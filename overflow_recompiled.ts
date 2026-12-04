@@ -20,7 +20,19 @@ abstract class Value {
     toString(): string { return `${this.data.toString()}${this.getType().toString() == "Type" ? "" : " : " + this.getType().toString()}`; }
     assignableTo(other: Value) { return this == other; }
     assignableFrom(other: Value) { return this == other; }
-    coercesTo(other: Value) { return this.assignableTo(other) || other.assignableFrom(this); }
+    prune() {
+        return this instanceof Unknown ? this.resolve() : this;
+    }
+    coercesTo(other: Value) {
+        // handle unknowns first
+        const source = this.prune(), target = other.prune();
+        return source.assignableTo(target) || target.assignableFrom(source);
+    }
+    // subtly different from `coercesTo`. this one is a 2-way street.
+    unifiesWith(other: Value) {
+        const source = this.prune(), target = other.prune();
+        return source == target || (source.coercesTo(target) && target.coercesTo(source));
+    }
 }
 // this one is pretty special. it represents something that I don't know yet
 // once I figure it out, it can be mutated to show its computed type to everyone
@@ -30,13 +42,27 @@ class Unknown extends Value {
     constructor(public name: symbol) { super(new Mystery(name.description!)); }
     static nextMetavariable() {
         this.howManyMetas++;
-        return new Unknown(Symbol("† " + this.howManyMetas));
+        return Symbol("† " + this.howManyMetas);
     }
     toString() {
-        return this.binding?.toString() ?? (this.name.description!.startsWith("† ") ? "" : "? ") + this.name.description!;
+        return this.binding ? ("*" + this.binding.toString()) : (this.name.description!.startsWith("† ") ? "" : "? ") + this.name.description!;
     }
     bind(value: Value) {
+        if(this.binding) throw new Error(`${this.name.description} is already bound`);
         this.binding = value;
+    }
+    resolve(): Value {
+        if(!this.binding) return this;
+        if(this.binding instanceof Unknown) this.binding = this.binding.resolve(); // recurse
+        return this.binding;
+    }
+    unifiesWith(other: Value) {
+        if(this.binding) {
+            return this.resolve().unifiesWith(other);
+        } else {
+            this.bind(other);
+            return true;
+        }
     }
 }
 
@@ -188,7 +214,16 @@ class FuncTypeData extends Data {
 }
 class FuncType extends Value {
     constructor(public argType: Value, public returnType: Value, public specialize: (input: Value) => Value = () => this.returnType) { super(new FuncTypeData(argType, returnType)); }
-    assignableTo(other: Value) { return other instanceof FuncType && this.argType.coercesTo(other.argType) && this.returnType.coercesTo(other.returnType); }
+    assignableTo(other: Value) {
+        return other instanceof FuncType
+            && this.argType.coercesTo(other.argType)
+            && this.returnType.coercesTo(other.returnType);
+    }
+    unifiesWith(other: Value) {
+        return other instanceof FuncType
+            && this.argType.unifiesWith(other.argType)
+            && this.returnType.unifiesWith(other.returnType);
+    }
 }
 class FuncData extends Data {
     constructor(public argument: symbol, public body: Expression, public context: Environment) { super(); }
@@ -239,7 +274,7 @@ class Call extends Expression {
         const arg = this.argument.checkExprType(env);
         // we don't know whether this is a function or an unknown thing...
         if(func instanceof Unknown) {
-            const returnType = Unknown.nextMetavariable();
+            const returnType = new Unknown(Unknown.nextMetavariable());
             if(func == arg) throw new Error(`Binding ${func.toString()} to itself in ${this.func.toString()} will cause an infinite loop`);
             func.bind(new FuncType(arg, returnType));
             return returnType;
@@ -322,8 +357,12 @@ onMe.debug();
 class SignatureData extends Data {
     // here, the `Value`s in `Value[]` are types.
     // also this class is honestly kinda pointless lmeow
-    constructor(public constructors: Record<symbol, Value[]>) { super(); }
-    toString() { return "Γ"; } // it's usually obvious enough from context
+    constructor(public id: symbol, public constructors: Record<symbol, Value[]>) { super(); }
+    toString() {
+        if(!this.id.description?.startsWith("† ")) return "Γ"; // it's usually obvious enough from context
+        const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
+        return `Γ ${this.id.description.slice(2)} (${myKeys.map(x => `${x.description}<${this.constructors[x]!.map(y => y.toString()).join(", ")}>`).join(", ")})`;
+    }
 }
 class Signature extends Value {
     // do `Signature`s have an analogue of `FuncType.specialize` ?
@@ -331,30 +370,45 @@ class Signature extends Value {
     // classes, on the other hand, have a symbol and several input types instead of just one input type
     // and a class doesn't have an expression for the body, either... in fact there are no expressions involved anywhere
     // so, no `specialize`.
-    constructor(public constructors: Record<symbol, Value[]>) { super(new SignatureData(constructors)); }
+    constructor(public id: symbol, public constructors: Record<symbol, Value[]>, public inst: Instance) { super(new SignatureData(id, constructors)); }
 }
 // these next two are very analogous to `FuncData` and `Func`
 class ClassData extends Data {
     constructor(public id: symbol, public constructors: Record<symbol, Expression[]>, public context: Environment) { super(); }
-    toString() { return this.id.description!; }
+    toString() { return "Λ " + this.id.description!; }
 }
 class Class extends Value {
     constructor(public factory: Factory, public context: Environment) {
-        super(new ClassData(factory.id, factory.constructors, context), () => factory.checkExprType(context));
+        super(new ClassData(factory.id, factory.constructors(), context), () => factory.checkExprType(context));
+    }
+    assignableTo(other: Value) {
+        return other instanceof Class && this.factory == other.factory && this.context == other.context;
     }
 }
+
+class Instance extends Value {
+    constructor(public factory: Factory) { super(new Mystery(factory.id.description!)); }
+    toString() { return "Δ " + this.factory.id.description!; }
+    assignableTo(other: Value) { return other instanceof Instance && this.factory == other.factory; }
+}
+
 class Factory extends Expression {
-    constructor(public id: symbol, public constructors: Record<symbol, Expression[]>) { super(); }
-    toString() { return "Ψ"; }
+    constructor(public id: symbol, public constructors: () => Record<symbol, Expression[]>) { super(); }
+    toString() { return "Ψ " + this.id.description; }
     checkExprType(env: Environment) {
         // as discussed above, a `Factory`'s type is its `Signature`
         // but how to get a `Signature`, you ask? well we need to turn those `Expression`s into `Value`s
-        // this could be done by simply evaluating each one
-        // `evalExpr` here is only a *little* bit dangerous.
-        const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
-        return new Signature(myKeys.map(key => ({[key]: this.constructors[key]!.map(
-            expr => expr.evalExpr(env)
-        )})).reduce((p, c) => ({...p, ...c}), {}));
+        const ctor = this.constructors();
+        const myKeys = Reflect.ownKeys(ctor) as symbol[];
+        const constructors: Record<symbol, Value[]> = {};
+        for(const key of myKeys) {
+            constructors[key] = ctor[key]!.map(expr => {
+                const type = expr.checkExprType(env);
+                // signatures need to get turned into their `Instance` counterparts
+                return type instanceof Signature ? type.inst : type;
+            });
+        }
+        return new Signature(this.id, constructors, new Instance(this));
     }
     evalExpr(env: Environment) {
         // this is literally the same as `Lambda.evalExpr` but with `Func` changed to `Class`
@@ -363,7 +417,7 @@ class Factory extends Expression {
 }
 
 // let's try making some booleans
-const bool = new Factory(Symbol.for("Bool"), {[Symbol.for("true")]: [], [Symbol.for("false")]: []});
+const bool = new Factory(Symbol.for("Bool"), () => ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
 bool.debug();
 
 // oh wait. we have to construct them! let's do that.
@@ -371,7 +425,7 @@ class ObjData extends Data {
     // an object's data consists of the class that was used to construct it, the constructor that was used,
     // and all of the fields
     constructor(public cls: Class, public cons: symbol, public fields: Value[]) { super(); }
-    toString() { return `${this.cons.description!}${this.fields.length ? ` <${this.fields.map(x => x.toString()).join(", ")}>` : ""}`; }
+    toString() { return `Θ ${this.cons.description!}${this.fields.length ? ` <${this.fields.map(x => x.toString()).join(", ")}>` : ""}`; }
 }
 class Obj extends Value {
     // an object, like true or 1 or (3.0, 4.0) or something else
@@ -384,21 +438,115 @@ class Construct extends Expression {
     toString() { return "TODO: find a sensible representation for this"; }
     checkExprType(env: Environment) {
         // `Construct` evaluates to `Obj`, meaning that its type should be `Class`...
-        // it's potentially dangerous to simply evaluate `this.cls`, but that *is* what we're looking for, so...
-        // let's go for it.
-        return this.cls.evalExpr(env);
+        // it's potentially dangerous to simply evaluate `this.cls`, though.
+        // this is why `Signature`s exist!
+        const signature = this.cls.checkExprType(env);
+        // before just returning it, though, make sure that it's ok
+        if(signature instanceof Unknown) {
+            // this situation is similar to calling an unknown value
+            // in that case, we knew that the unknown value was a function that could take the argument
+            // in this case, it's similar... we know that `this.cls` is a `Factory`
+            // we don't know how many constructors it has, but let's just assume it only has the one
+            const myFactory = new Factory(Unknown.nextMetavariable(), () => ({[this.cons]: this.fields}));
+            const check = myFactory.checkExprType(env);
+            signature.bind(check);
+            return check.inst;
+        }
+        if(!(signature instanceof Signature)) throw new Error(`${this.cls.toString()} doesn't have a class signature`);
+        // using the signature, we can check the constructor to see if it's ok
+        if(!(this.cons in signature.constructors)) {
+            const consList = Reflect.ownKeys(signature.constructors) as symbol[];
+            throw new Error(`${this.cons.description} is not a valid constructor (the constructors for ${signature.id.description} are: ${consList.length ? consList.map(x => x.description).join(", ") : "none"})`);
+        }
+        const expected = signature.constructors[this.cons]!, actual = this.fields.map(x => x.checkExprType(env));
+        if(expected.length != actual.length) throw new Error(`Expected ${expected.length} arguments for ${signature.id.description}.${this.cons.description}, but got ${actual.length}`);
+        // and check the types too
+        expected.forEach((ex, i) => {
+            const e = ex.prune(), a = actual[i]!.prune();
+            // what if `a` is `Unknown`? then it's a lot like calling a function with an unknown argument and known expected type
+            // simply bind it to the expected type
+            if(a instanceof Unknown) {
+                a.bind(e);
+                return; // no issues here
+            }
+            // or... what if the OTHER one is an unknown?!
+            if(e instanceof Unknown) {
+                // this is seriously spooky
+                e.bind(a);
+                return; // no issues here either
+            }
+            if(!a.unifiesWith(e)) throw new Error(`Wrong type for field #${i} of ${signature.id.description}.${this.cons.description}: expected ${e.toString()} but got ${a.toString()}`);
+        });
+        return signature.inst;
     }
     evalExpr(env: Environment) {
         const cls = this.cls.evalExpr(env);
         const fields = this.fields.map(x => x.evalExpr(env));
-        if(cls instanceof Unknown) throw new Error("not implemented");
-        if(fields.some(x => x instanceof Unknown)) throw new Error("not doing this rn");
         if(!(cls instanceof Class)) throw new Error(`${this.cls.toString()} is not a class`);
         return new Obj(cls, this.cons, fields);
-        // TODO: ensure that the type and number of fields is appropriate
     }
 }
 
-// let's construct one of those booleans...
+// let's construct some of those booleans...
 const _true = new Construct(bool, Symbol.for("true"), []);
 _true.debug();
+const _false = new Construct(bool, Symbol.for("false"), []);
+_false.debug();
+// and what about a class to hold a bool?
+const boolHolder = new Factory(Symbol.for("BoolHolder"), () => ({[Symbol.for("mk")]: [bool]}));
+boolHolder.debug();
+const falseHeld = new Construct(boolHolder, Symbol.for("mk"), [_false]);
+falseHeld.debug();
+// let's make a function that encloses bools
+const hold = new Lambda(Symbol.for("b"), new Construct(boolHolder, Symbol.for("mk"), [new Identifier(Symbol.for("b"))]));
+hold.debug();
+
+// classes are first-class objects now! check this one out:
+const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
+    new Identifier(Symbol.for("it")),
+    Symbol.for("mk"),
+    [_true]
+));
+callMkTrueOnIt.debug(); // it's honestly crazy that this works
+new Call(callMkTrueOnIt, boolHolder).debug();
+
+// how 'bout another type? here's a few `Maybe` for ya, straight out of Haskell
+// this is a lambda that returns a factory... a factory factory if you will
+const maybe = new Lambda(Symbol.for("what"), new Factory(
+    Symbol.for("Maybe"),
+    () => ({
+        [Symbol.for("nothing")]: [],
+        [Symbol.for("just")]: [new Identifier(Symbol.for("what"))]
+    })
+));
+maybe.debug();
+const callMeMaybe = new Construct(new Call(maybe, bool), Symbol.for("just"), [_true]);
+callMeMaybe.debug();
+// it works! but it's kind of annoying to pass a parameter like that...
+// what if I'm lazy and don't want to add another `Call` every time I want to make a `Maybe`?
+const anotherMaybe = new Factory(
+    Symbol.for("AnotherMaybe"),
+    () => ({
+        [Symbol.for("nothing")]: [],
+        [Symbol.for("just")]: [new OpaqueExpr("me", new Unknown(Symbol.for("me")))]
+    })
+);
+anotherMaybe.debug();
+const callMeAgain = new Construct(anotherMaybe, Symbol.for("just"), [_false]);
+callMeAgain.debug(); // tada! `anotherMaybe` infers the type!
+const callOneMoTime = new Construct(anotherMaybe, Symbol.for("just"), [lambdaTest]);
+callOneMoTime.debug(); // if I change the parameter, it automatically works
+// I could even have two parameters that are forced to be the same type
+// once one of them resolves the `Unknown`, the other is forced to comply
+const pear = new Factory(
+    Symbol.for("Pear"), () => {
+        const whatKindOfPear = new Unknown(Symbol.for("pear"));
+        // the exact same variable is used to force the two fields to share one `Unknown`
+        return {[Symbol.for("mk")]: [new OpaqueExpr("a", whatKindOfPear), new OpaqueExpr("b", whatKindOfPear)]};
+    }
+);
+pear.debug();
+const goodPear = new Construct(pear, Symbol.for("mk"), [_false, _true]);
+goodPear.debug();
+const badPear = new Construct(pear, Symbol.for("mk"), [lambdaTest, new Lambda(Symbol.for("q"), new Identifier(Symbol.for("q")))]);
+badPear.debug(); // unification succeeds!
