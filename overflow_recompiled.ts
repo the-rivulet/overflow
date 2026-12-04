@@ -25,8 +25,13 @@ abstract class Value {
 // this one is pretty special. it represents something that I don't know yet
 // once I figure it out, it can be mutated to show its computed type to everyone
 class Unknown extends Value {
+    static howManyMetas = 0;
     public binding?: Value;
     constructor(public name: symbol) { super(new Mystery(name.description!)); }
+    static nextMetavariable() {
+        this.howManyMetas++;
+        return new Unknown(Symbol("† " + this.howManyMetas));
+    }
     toString() {
         return this.binding?.toString() ?? (this.name.description!.startsWith("† ") ? "" : "? ") + this.name.description!;
     }
@@ -234,7 +239,7 @@ class Call extends Expression {
         const arg = this.argument.checkExprType(env);
         // we don't know whether this is a function or an unknown thing...
         if(func instanceof Unknown) {
-            const returnType = new Unknown(Symbol("† result"));
+            const returnType = Unknown.nextMetavariable();
             if(func == arg) throw new Error(`Binding ${func.toString()} to itself in ${this.func.toString()} will cause an infinite loop`);
             func.bind(new FuncType(arg, returnType));
             return returnType;
@@ -243,8 +248,8 @@ class Call extends Expression {
         if(!(func instanceof FuncType)) {
             throw new Error(`${this.func.toString()} is not a function, it is: ${func.toString()}`);
         }
-        const specialized = func.specialize((arg));
-        return specialized;
+        return func.specialize(arg);
+        // TODO: see if this actually requires the argument type to be correct...
     }
     evalExpr(env: Environment) {
         // to evaluate a `Call` expression, add the argument to the context then evaluate the body
@@ -290,8 +295,110 @@ const callMe = new Lambda(
         new Identifier(Symbol.for("f")), new Identifier(Symbol.for("x"))
     ))
 );
-callMe.debug(); // it does some cool inference, and it works!
+callMe.debug();
+// it does some cool inference, and it works!
 // but this one doesn't:
 /*const callMeOnMe = new Lambda(
     Symbol.for("f"), new Call(new Identifier(Symbol.for("f")), new Identifier(Symbol.for("f")))
 );*/
+
+// what happens when you call a function recursively?
+const onMe = new Let(
+    Symbol.for("I'm going to loop myself!"), new Lambda(
+        Symbol.for("x"), new Call(new Identifier(Symbol.for("I'm going to loop myself!")), new Identifier(Symbol.for("x")))
+    ),
+    new Identifier(Symbol.for("I'm going to loop myself!"))
+);
+onMe.debug();
+// the function compiles just fine, but it's actually uncallable. weird.
+/*const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
+
+// next thing to add is classes!! they're a little tricky, so I'll have to be careful
+// they're a little bit analogous to functions... kinda... maybe... slightly
+// unlike some other programming languages, the type of a class is not Type.
+// instead, it is `Signature`, which is like an intermediary that just holds all the constructors
+// and the fields that each one wants.
+// the type of `Signature` on the other hand...
+class SignatureData extends Data {
+    // here, the `Value`s in `Value[]` are types.
+    // also this class is honestly kinda pointless lmeow
+    constructor(public constructors: Record<symbol, Value[]>) { super(); }
+    toString() { return "Γ"; } // it's usually obvious enough from context
+}
+class Signature extends Value {
+    // do `Signature`s have an analogue of `FuncType.specialize` ?
+    // recall that `specialize` attempts to determine a more specific return type for a given input type
+    // classes, on the other hand, have a symbol and several input types instead of just one input type
+    // and a class doesn't have an expression for the body, either... in fact there are no expressions involved anywhere
+    // so, no `specialize`.
+    constructor(public constructors: Record<symbol, Value[]>) { super(new SignatureData(constructors)); }
+}
+// these next two are very analogous to `FuncData` and `Func`
+class ClassData extends Data {
+    constructor(public id: symbol, public constructors: Record<symbol, Expression[]>, public context: Environment) { super(); }
+    toString() { return this.id.description!; }
+}
+class Class extends Value {
+    constructor(public factory: Factory, public context: Environment) {
+        super(new ClassData(factory.id, factory.constructors, context), () => factory.checkExprType(context));
+    }
+}
+class Factory extends Expression {
+    constructor(public id: symbol, public constructors: Record<symbol, Expression[]>) { super(); }
+    toString() { return "Ψ"; }
+    checkExprType(env: Environment) {
+        // as discussed above, a `Factory`'s type is its `Signature`
+        // but how to get a `Signature`, you ask? well we need to turn those `Expression`s into `Value`s
+        // this could be done by simply evaluating each one
+        // `evalExpr` here is only a *little* bit dangerous.
+        const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
+        return new Signature(myKeys.map(key => ({[key]: this.constructors[key]!.map(
+            expr => expr.evalExpr(env)
+        )})).reduce((p, c) => ({...p, ...c}), {}));
+    }
+    evalExpr(env: Environment) {
+        // this is literally the same as `Lambda.evalExpr` but with `Func` changed to `Class`
+        return new Class(this, env);
+    }
+}
+
+// let's try making some booleans
+const bool = new Factory(Symbol.for("Bool"), {[Symbol.for("true")]: [], [Symbol.for("false")]: []});
+bool.debug();
+
+// oh wait. we have to construct them! let's do that.
+class ObjData extends Data {
+    // an object's data consists of the class that was used to construct it, the constructor that was used,
+    // and all of the fields
+    constructor(public cls: Class, public cons: symbol, public fields: Value[]) { super(); }
+    toString() { return `${this.cons.description!}${this.fields.length ? ` <${this.fields.map(x => x.toString()).join(", ")}>` : ""}`; }
+}
+class Obj extends Value {
+    // an object, like true or 1 or (3.0, 4.0) or something else
+    // the type of an `Obj` is the `Class` used to construct it.
+    // the hierarchy: value -> `Obj` -> `Class` -> `Signature` -> `Type`
+    constructor(public cls: Class, public cons: symbol, public fields: Value[]) { super(new ObjData(cls, cons, fields), () => cls); }
+}
+class Construct extends Expression {
+    constructor(public cls: Expression, public cons: symbol, public fields: Expression[]) { super(); }
+    toString() { return "TODO: find a sensible representation for this"; }
+    checkExprType(env: Environment) {
+        // `Construct` evaluates to `Obj`, meaning that its type should be `Class`...
+        // it's potentially dangerous to simply evaluate `this.cls`, but that *is* what we're looking for, so...
+        // let's go for it.
+        return this.cls.evalExpr(env);
+    }
+    evalExpr(env: Environment) {
+        const cls = this.cls.evalExpr(env);
+        const fields = this.fields.map(x => x.evalExpr(env));
+        if(cls instanceof Unknown) throw new Error("not implemented");
+        if(fields.some(x => x instanceof Unknown)) throw new Error("not doing this rn");
+        if(!(cls instanceof Class)) throw new Error(`${this.cls.toString()} is not a class`);
+        return new Obj(cls, this.cons, fields);
+        // TODO: ensure that the type and number of fields is appropriate
+    }
+}
+
+// let's construct one of those booleans...
+const _true = new Construct(bool, Symbol.for("true"), []);
+_true.debug();
