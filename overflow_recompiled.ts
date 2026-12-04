@@ -8,7 +8,7 @@ abstract class Data {
 // sometimes there isn't a useful piece of data (for example if this is a placeholder)
 class Mystery extends Data {
     constructor(public description = "mystery") { super(); }
-    toString() { return "?" + this.description; }
+    toString() { return "φ " + this.description; }
 }
 
 // a value with its corresponding type. appears as the result of a finished evaluation.
@@ -22,6 +22,19 @@ abstract class Value {
     assignableFrom(other: Value) { return this == other; }
     coercesTo(other: Value) { return this.assignableTo(other) || other.assignableFrom(this); }
 }
+// this one is pretty special. it represents something that I don't know yet
+// once I figure it out, it can be mutated to show its computed type to everyone
+class Unknown extends Value {
+    public binding?: Value;
+    constructor(public name: symbol) { super(new Mystery(name.description!)); }
+    toString() {
+        return this.binding?.toString() ?? (this.name.description!.startsWith("† ") ? "" : "? ") + this.name.description!;
+    }
+    bind(value: Value) {
+        this.binding = value;
+    }
+}
+
 // types also have types... this is kind of  an infinite loop
 // "universe levels" solve that problem! this is basically the same as how they are in Lean
 class UniverseLevel extends Data {
@@ -40,7 +53,6 @@ class UniverseType extends Value {
 // used for testing, mainly
 class OpaqueType extends Value {
     constructor(public desc: string, type: () => Value = () => new UniverseType()) { super(new Mystery(desc), type); }
-    assignableTo(other: Value) { return other instanceof OpaqueType &&this.desc == other.desc; }
 }
 
 // anything that can be evaluated to get a value
@@ -53,20 +65,27 @@ abstract class Expression {
     abstract checkExprType(env: Environment): Value;
     abstract evalExpr(env: Environment): Value;
     debug(env = new Environment()) {
-        console.log(this.checkExprType(env).toString());
-        console.log(this.evalExpr(env).toString());
+        try {
+            this.checkExprType(env).toString(); // check its type
+            console.log(this.evalExpr(env).toString());
+        } catch(e) {
+            if(e instanceof Error) console.warn(e.message);
+            else throw e;
+        }
     }
 }
 // first, there needs to be a way to add a dummy expression that doesn't do anything
 // this is helpful for testing
 class OpaqueValue extends Value {
-    constructor(public name: string, public type: Value = new UniverseType()) { super(new Mystery(name), () => type); }
+    constructor(public name: string, public type: () => Value = () => new UniverseType()) {
+        super(new Mystery(name), type);
+    }
 }
 class OpaqueExpr extends Expression {
     constructor(public name: string, public type: Value = new UniverseType()) { super(); }
     toString() { return this.name; }
-    checkExprType(env: Environment) { return this.type; }
-    evalExpr(_: Environment) { return new OpaqueValue(this.name, this.type); }
+    checkExprType(_: Environment) { return this.type; }
+    evalExpr(_: Environment) { return new OpaqueValue(this.name, () => this.type); }
 }
 
 // the environment, which holds defined identifiers
@@ -86,7 +105,7 @@ class Environment {
     }
     get(name: symbol): Value {
         if(this.tryGet(name)) return this.tryGet(name)!;
-        throw new Error(`Couldn't find ${name.description} in environment`);
+        throw new Error(`Couldn't find ${name.description} in environment (found ${(Reflect.ownKeys(this.all()) as symbol[]).length ? (Reflect.ownKeys(this.all()) as symbol[]).map(x => x.description!).join(", ") : "nothing"})`);
     }
     has(name: symbol): boolean { return name in this.bindings || this.parent?.has(name) || false; }
     and(name: symbol, value: Value) { return new Environment(this, {[name]: value}); }
@@ -105,19 +124,20 @@ class Environment {
 // since everything is an expression, after defining the variable you have to do something else
 class Let extends Expression {
     constructor(public name: symbol, public value: Expression, public then: Expression) { super(); }
-    toString() { return `${this.name.toString()} = ${this.value.toString()}; ${this.then.toString()}`; }
-    addPlaceholder(env = new Environment()) {
-        return env.and(this.name, new OpaqueType(this.name.toString(), () => this.value.checkExprType(env)));
+    toString() { return `${this.name.description!} = ${this.value.toString()}; ${this.then.toString()}`; }
+    addPlaceholder(placeholderType: () => Value, env = new Environment()) {
+        return env.and(this.name, new OpaqueValue(this.name.toString(), placeholderType));
     }
     checkExprType(env: Environment) {
-        // to check the type of a `Let` expression, just check the type of the "something else" it does
-        // but also add the variable to the environment in case it's needed (which it will 99% of the time)
-        // also, hold on to the inferred types and pass them up the chain
-        return this.then.checkExprType(this.addPlaceholder(env));
+        // when checking the type of a `Let`, initially we don't even know the type of the variable
+        // first, let's put in a `Dummy` and try to see if the definition gives any clues
+        const myValue = this.value.checkExprType(this.addPlaceholder(() => new Unknown(this.name), env));
+        // then, use that to find the result of the `then`
+        return this.then.checkExprType(this.addPlaceholder(() => myValue, env));
     }
     evalExpr(env: Environment) {
         // to evaluate a `Let` expression, first add its variable to the environment...
-        const newVal = this.value.evalExpr(this.addPlaceholder(env));
+        const newVal = this.value.evalExpr(this.addPlaceholder(() => new Unknown(this.name), env)); // this part is necessary for recursion
         const newEnv = env.and(this.name, newVal);
         // ... then evaluate the "something else"
         return this.then.evalExpr(newEnv);
@@ -126,7 +146,7 @@ class Let extends Expression {
 // and, of course, we need a way to get the variables back out too
 class Identifier extends Expression {
     constructor(public name: symbol) { super(); }
-    toString() { return "*" + this.name.description!; }
+    toString() { return "ι " + this.name.description!; }
     checkExprType(env: Environment) {
         // the type of an `Identifier` expression is the type of whatever the variable is
         // it is an error if the variable is not defined by this point
@@ -144,22 +164,26 @@ const letTest = new Let(
     new Identifier(Symbol.for("foo"))
 );
 letTest.debug();
+// but what happens when something is defined to be itself?
+const myselfTest = new Let(Symbol.for("myself"), new Identifier(Symbol.for("myself")), new Identifier(Symbol.for("myself")));
+myselfTest.debug();
+// it turns out that kinda just works
+// weird...
 
 // now, for a tricky part... functions!
 // they use a special type, `Dummy`, as a placeholder while determining what their argument type should be
-// `Dummy` is a bit special, because `checkExprType` will look for dummies and report what types they should be
-class Dummy extends Value {
-    constructor(public name: symbol) { super(new Mystery(name.description!)); }
-    toString() { return "#" + this.name.description!; }
-    assignableTo(_: Value) { return true; } // a dummy is assignable to anything
-    assignableFrom(_: Value) { return true; } // anything can be assigned to a dummy
-}
 class FuncTypeData extends Data {
     constructor(public argType: Value, public returnType: Value) { super(); }
-    toString() { return `${this.argType.toString()} -> ${this.returnType.toString()}`; }
+    toString() {
+        // this can sometimes look ambiguous if the first part also has a "->" in it
+        const firstPart = this.argType.toString();
+        const maybeParenthesized = firstPart.includes("->") ? `(${firstPart})` : firstPart;
+        return `${maybeParenthesized} -> ${this.returnType.toString()}`; 
+    }
 }
 class FuncType extends Value {
     constructor(public argType: Value, public returnType: Value, public specialize: (input: Value) => Value = () => this.returnType) { super(new FuncTypeData(argType, returnType)); }
+    assignableTo(other: Value) { return other instanceof FuncType && this.argType.coercesTo(other.argType) && this.returnType.coercesTo(other.returnType); }
 }
 class FuncData extends Data {
     constructor(public argument: symbol, public body: Expression, public context: Environment) { super(); }
@@ -173,14 +197,16 @@ class Func extends Value {
 class Lambda extends Expression {
     constructor(public argument: symbol, public body: Expression) { super(); }
     toString() { return "λ"; }
-    addPlaceholder(env = new Environment()) {
-        return env.and(this.argument, new OpaqueType(this.argument.description!, () => new Dummy(this.argument)));
+    addPlaceholder(placeholderType: () => Value, env = new Environment()) {
+        return env.and(this.argument, new OpaqueValue(this.argument.description!, placeholderType));
     }
     checkExprType(env: Environment) {
-        // add a `Dummy`, then check the type of the result
+        // this is a bit tricky, we need to (do our best to) infer the input type
+        // intially, we don't know what it is
+        const argType = new Unknown(this.argument);
         return new FuncType(
-            new Dummy(this.argument),
-            this.body.checkExprType(this.addPlaceholder(env)),
+            argType,
+            this.body.checkExprType(this.addPlaceholder(() => argType, env)),
             input => this.typeForInput(input, env)
         );
     }
@@ -204,13 +230,21 @@ class Call extends Expression {
     constructor(public func: Expression, public argument: Expression) { super(); }
     toString() { return `${this.func.toString()} (${this.argument.toString()})`; }
     checkExprType(env: Environment) {
-        // to check the type of a `Call`, check what the type of the body would be
-        // with the given argument type
         const func = this.func.checkExprType(env);
-        if(!(func instanceof FuncType)) throw new Error(`${this.func.toString()} is not a function`);
         const arg = this.argument.checkExprType(env);
-        if(!arg.coercesTo(func.argType)) throw new Error(`Wrong type for ${this.func.toString()}: expected ${func.argType.toString()} but got ${arg.toString()}`);
-        return func.specialize(arg);
+        // we don't know whether this is a function or an unknown thing...
+        if(func instanceof Unknown) {
+            const returnType = new Unknown(Symbol("† result"));
+            if(func == arg) throw new Error(`Binding ${func.toString()} to itself in ${this.func.toString()} will cause an infinite loop`);
+            func.bind(new FuncType(arg, returnType));
+            return returnType;
+        }
+        // ... but if it's neither, that's not good
+        if(!(func instanceof FuncType)) {
+            throw new Error(`${this.func.toString()} is not a function, it is: ${func.toString()}`);
+        }
+        const specialized = func.specialize((arg));
+        return specialized;
     }
     evalExpr(env: Environment) {
         // to evaluate a `Call` expression, add the argument to the context then evaluate the body
@@ -250,3 +284,14 @@ fullApplication1.debug();
 const fullApplication2 = new Call(partialApplication2, new OpaqueExpr("triangle", new OpaqueType("shape")));
 fullApplication2.debug();
 // everything works as desired!
+// let's test some higher-order functions, too
+const callMe = new Lambda(
+    Symbol.for("f"), new Lambda(Symbol.for("x"), new Call(
+        new Identifier(Symbol.for("f")), new Identifier(Symbol.for("x"))
+    ))
+);
+callMe.debug(); // it does some cool inference, and it works!
+// but this one doesn't:
+/*const callMeOnMe = new Lambda(
+    Symbol.for("f"), new Call(new Identifier(Symbol.for("f")), new Identifier(Symbol.for("f")))
+);*/
