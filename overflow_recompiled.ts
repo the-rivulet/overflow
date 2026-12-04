@@ -17,7 +17,8 @@ abstract class Value {
     // the reason that the type of `getType` is `() => Value` and not just `Value`
     // is because eagerly evaluating it would cause an infinite loop (because EVERYTHING has a type)
     constructor(public data: Data, public getType: () => Value = () => new UniverseType()) {}
-    toString(): string { return `${this.data.toString()}${this.getType().toString() == "Type" ? "" : " : " + this.getType().toString()}`; }
+    // a few types cause needless clutter so I remove them vvvvvvvvvvv
+    toString(): string { return `${this.data.toString()}${["Type", "Γ"].includes(this.getType().toString()) ? "" : " : " + this.getType().toString()}`; }
     assignableTo(other: Value) { return this == other; }
     assignableFrom(other: Value) { return this == other; }
     prune() {
@@ -160,10 +161,11 @@ class Let extends Expression {
         return env.and(this.name, new OpaqueValue(this.name.toString(), placeholderType));
     }
     checkExprType(env: Environment) {
-        // when checking the type of a `Let`, initially we don't even know the type of the variable
-        // first, let's put in a `Dummy` and try to see if the definition gives any clues
-        const myValue = this.value.checkExprType(this.addPlaceholder(() => new Unknown(this.name), env));
-        // then, use that to find the result of the `then`
+        const myUnknown = new Unknown(this.name);
+        const innerEnv = this.addPlaceholder(() => myUnknown, env);
+        const myValue = this.value.checkExprType(innerEnv);
+        // patch it back in!
+        if(myValue != myUnknown) myUnknown.bind(myValue);
         return this.then.checkExprType(this.addPlaceholder(() => myValue, env));
     }
     evalExpr(env: Environment) {
@@ -338,15 +340,15 @@ callMe.debug();
 );*/
 
 // what happens when you call a function recursively?
-const onMe = new Let(
+// it throws "I'm going to loop myself! is already bound"
+// and if you bypass that check then it throws a stack overflow
+/*const onMe = new Let(
     Symbol.for("I'm going to loop myself!"), new Lambda(
         Symbol.for("x"), new Call(new Identifier(Symbol.for("I'm going to loop myself!")), new Identifier(Symbol.for("x")))
     ),
     new Identifier(Symbol.for("I'm going to loop myself!"))
 );
-onMe.debug();
-// the function compiles just fine, but it's actually uncallable. weird.
-/*const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
+const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
 
 // next thing to add is classes!! they're a little tricky, so I'll have to be careful
 // they're a little bit analogous to functions... kinda... maybe... slightly
@@ -402,11 +404,7 @@ class Factory extends Expression {
         const myKeys = Reflect.ownKeys(ctor) as symbol[];
         const constructors: Record<symbol, Value[]> = {};
         for(const key of myKeys) {
-            constructors[key] = ctor[key]!.map(expr => {
-                const type = expr.checkExprType(env);
-                // signatures need to get turned into their `Instance` counterparts
-                return type instanceof Signature ? type.inst : type;
-            });
+            constructors[key] = ctor[key]!.map(expr => expr.checkExprType(env).prune());
         }
         return new Signature(this.id, constructors, new Instance(this));
     }
@@ -462,7 +460,9 @@ class Construct extends Expression {
         if(expected.length != actual.length) throw new Error(`Expected ${expected.length} arguments for ${signature.id.description}.${this.cons.description}, but got ${actual.length}`);
         // and check the types too
         expected.forEach((ex, i) => {
-            const e = ex.prune(), a = actual[i]!.prune();
+            // we need to do another signature to instance conversion
+            // because it may have been missed earlier
+            const rex = ex.prune(), e = rex instanceof Signature ? rex.inst : rex, a = actual[i]!.prune();
             // what if `a` is `Unknown`? then it's a lot like calling a function with an unknown argument and known expected type
             // simply bind it to the expected type
             if(a instanceof Unknown) {
@@ -550,3 +550,18 @@ const goodPear = new Construct(pear, Symbol.for("mk"), [_false, _true]);
 goodPear.debug();
 const badPear = new Construct(pear, Symbol.for("mk"), [lambdaTest, new Lambda(Symbol.for("q"), new Identifier(Symbol.for("q")))]);
 badPear.debug(); // unification succeeds!
+
+// just for fun, what about a loopy type?
+const nat = new Let(Symbol.for("nat"), new Factory(
+    Symbol.for("Nat"), () => ({
+        [Symbol.for("zero")]: [],
+        [Symbol.for("succ")]: [new Identifier(Symbol.for("nat"))]
+        // problem: this `Identifier` accepts anything that goes into it!
+        // `nat` is only an `Unknown` at the point where the `Identifier` is being evaluated
+    })
+), new Identifier(Symbol.for("nat")));
+nat.debug();
+const _0 = new Construct(nat, Symbol.for("zero"), []);
+_0.debug();
+const _1 = new Construct(nat, Symbol.for("succ"), [_0]);
+_1.debug();
