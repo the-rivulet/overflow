@@ -39,11 +39,15 @@ abstract class Value {
     }
     tryNormalize() {
         const resolved = this.prune();
-        return resolved instanceof Signature ? resolved.inst : resolved;
+        return resolved instanceof Signature ? resolved.inst : this;
     }
     tryGeneralize() {
         const resolved = this.prune();
-        return resolved instanceof Constructor ? resolved.spec : resolved;
+        return resolved instanceof Constructor ? resolved.spec : this;
+    }
+    trySignature() {
+        const resolved = this.prune();
+        return resolved instanceof Constructor ? resolved.signature : this;
     }
 }
 // this one is pretty special. it represents something that I don't know yet
@@ -120,7 +124,7 @@ abstract class Expression {
             this.checkExprType(env).toString(); // check its type
             console.log(this.evalExpr(env).toString());
         } catch(e) {
-            if(e instanceof Error) console.warn(e.message);
+            if(e instanceof Error) console.warn(e.stack);
             else throw e;
         }
     }
@@ -216,18 +220,6 @@ class Identifier extends Expression {
     }
 }
 
-// ok, now let's try using the expressions above!
-const letTest = new Let(
-    Symbol.for("foo"), new OpaqueExpr("cat", new OpaqueType("animal")),
-    new Identifier(Symbol.for("foo"))
-);
-letTest.debug();
-// but what happens when something is defined to be itself?
-const myselfTest = new Let(Symbol.for("myself"), new Identifier(Symbol.for("myself")), new Identifier(Symbol.for("myself")));
-myselfTest.debug();
-// it turns out that kinda just works
-// weird...
-
 // now, for a tricky part... functions!
 // they use a special type, `Dummy`, as a placeholder while determining what their argument type should be
 class FuncTypeData extends Data {
@@ -287,10 +279,6 @@ class Lambda extends Expression {
     }
 }
 
-// let's test defining a function!
-const lambdaTest = new Lambda(Symbol.for("x"), new Identifier(Symbol.for("x")));
-lambdaTest.debug();
-
 // of course, functions aren't very useful if you can't call them.
 // so the next thing to build is `Call`...
 class Call extends Expression {
@@ -310,7 +298,13 @@ class Call extends Expression {
         if(!(func instanceof FuncType)) {
             throw new Error(`${this.func.toString()} is not a function, it is: ${func.toString()}`);
         }
-        if(!arg.coercesTo(func.argType.prune())) throw new Error(`${this.argument.toString()} is not assignable to ${func.argType.prune().toString()}, its type is: ${arg.toString()}`);
+        const expected = func.argType.prune();
+        if(expected instanceof Unknown) {
+            const inferred = arg.tryGeneralize();
+            if(expected != inferred) expected.bind(inferred);
+        } else if(!arg.coercesTo(expected)) {
+            throw new Error(`${this.argument.toString()} is not assignable to ${expected.toString()}, its type is: ${arg.toString()}`);
+        }
         return func.specialize(arg);
     }
     evalExpr(env: Environment) {
@@ -322,58 +316,6 @@ class Call extends Expression {
         return func.lambda.body.evalExpr(newEnv);
     }
 }
-
-// let's call the function we defined earlier
-const callingTest = new Call(lambdaTest, new OpaqueExpr("cat", new OpaqueType("animal")));
-callingTest.debug();
-
-const callingTest2 = new Let(
-    Symbol.for("id"), lambdaTest,
-    new Call(new Identifier(Symbol.for("id")), new OpaqueExpr("cat", new OpaqueType("animal")))
-);
-callingTest2.debug();
-
-// some more complicated functions...
-// this one takes two arguments then returns the first
-const firstOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("x"))));
-firstOne.debug();
-// while this one takes two arguments and returns the second
-const secondOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("y"))));
-secondOne.debug();
-// let's see how they specialize when given an argument...
-const partialApplication1 = new Call(firstOne, new OpaqueExpr("cat", new OpaqueType("animal")));
-partialApplication1.debug();
-const partialApplication2 = new Call(secondOne, new OpaqueExpr("cat", new OpaqueType("animal")));
-partialApplication2.debug();
-// ... and when they're fully applied...
-const fullApplication1 = new Call(partialApplication1, new OpaqueExpr("triangle", new OpaqueType("shape")));
-fullApplication1.debug();
-const fullApplication2 = new Call(partialApplication2, new OpaqueExpr("triangle", new OpaqueType("shape")));
-fullApplication2.debug();
-// everything works as desired!
-// let's test some higher-order functions, too
-const callMe = new Lambda(
-    Symbol.for("f"), new Lambda(Symbol.for("x"), new Call(
-        new Identifier(Symbol.for("f")), new Identifier(Symbol.for("x"))
-    ))
-);
-callMe.debug();
-// it does some cool inference, and it works!
-// but this one doesn't:
-/*const callMeOnMe = new Lambda(
-    Symbol.for("f"), new Call(new Identifier(Symbol.for("f")), new Identifier(Symbol.for("f")))
-);*/
-
-// what happens when you call a function recursively?
-// it throws "I'm going to loop myself! is already bound"
-// and if you bypass that check then it throws a stack overflow
-/*const onMe = new Let(
-    Symbol.for("I'm going to loop myself!"), new Lambda(
-        Symbol.for("x"), new Call(new Identifier(Symbol.for("I'm going to loop myself!")), new Identifier(Symbol.for("x")))
-    ),
-    new Identifier(Symbol.for("I'm going to loop myself!"))
-);
-const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
 
 // next thing to add is classes!! they're a little tricky, so I'll have to be careful
 // they're a little bit analogous to functions... kinda... maybe... slightly
@@ -388,6 +330,7 @@ class SignatureData extends Data {
     toString(verbose: boolean) {
         const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
         if(verbose) {
+            // make the inner items non-verbose
             return `Γ ${this.id.description!} (${myKeys.map(x => `${x.description}${this.constructors[x]?.length ? `<${this.constructors[x]!.map(y => y.toString(false)).join(", ")}>` : ""}`).join(", ")})`;
         } else {
             return `Γ ${this.id.description!} (${myKeys.map(x => x.description).join(", ")})`;
@@ -402,16 +345,7 @@ class Signature extends Value {
     // so, no `specialize`.
     constructor(public id: symbol, public constructors: Record<symbol, Value[]>, public inst: Specification) { super(new SignatureData(id, constructors)); }
     assignableTo(other: Value) {
-        if(!(other instanceof Signature)) return false;
-        const my = Reflect.ownKeys(this.constructors) as symbol[], theirs = Reflect.ownKeys(other.constructors) as symbol[];
-        // I need to have every key they have, and it needs to be the same
-        return theirs.every(
-            key => my.includes(key)
-                && this.constructors[key]!.length == other.constructors[key]!.length
-                && this.constructors[key]!.every((x, i) => {
-                    return x.tryNormalize().assignableTo(other.constructors[key]![i]!);
-                })
-        );
+        return new Blueprint(this.constructors).assignableTo(other);
     }
 }
 // these next two are very analogous to `FuncData` and `Func`
@@ -434,7 +368,9 @@ class Class extends Value {
 class Specification extends Value {
     constructor(public factory: Factory) { super(new Mystery(factory.id.description!)); }
     toString() { return "Δ " + this.factory.id.description!; }
-    assignableTo(other: Value) { return other instanceof Specification && this.factory == other.factory; }
+    assignableTo(other: Value) {
+        return other instanceof Specification && this.factory == other.factory;
+    }
 }
 
 class Factory extends Expression {
@@ -447,7 +383,7 @@ class Factory extends Expression {
         const myKeys = Reflect.ownKeys(ctor) as symbol[];
         const constructors: Record<symbol, Value[]> = {};
         for(const key of myKeys) {
-            constructors[key] = ctor[key]!.map(expr => expr.checkExprType(env).prune());
+            constructors[key] = ctor[key]!.map(expr => expr.checkExprType(env));
         }
         return new Signature(this.id, constructors, new Specification(this));
     }
@@ -456,10 +392,6 @@ class Factory extends Expression {
         return new Class(this, env);
     }
 }
-
-// let's try making some booleans
-const bool = new Factory(Symbol.for("Bool"), () => ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
-bool.debug();
 
 // oh wait. we have to construct them! let's do that.
 // first, we need a type to describe an object created with a particular constructor
@@ -535,7 +467,7 @@ class Construct extends Expression {
         expected.forEach((ex, i) => {
             // we need to do another signature to instance conversion
             // because it may have been missed earlier
-            const e = ex.prune().tryNormalize(), a = actual[i]!.prune();
+            const e = ex.prune().tryNormalize(), a = actual[i]!;
             // what if `a` is `Unknown`? then it's a lot like calling a function with an unknown argument and known expected type
             // simply bind it to the expected type
             if(a instanceof Unknown) {
@@ -561,12 +493,247 @@ class Construct extends Expression {
     }
 }
 
-// classes are fully functional... SO POWERFUL.
-// let's construct some of those booleans...
+// these fields are cool and all, but right now they're kinda pointless
+// let's add a way to access them!
+// it will expect a particular `Constructor`, because otherwise how do you dereference stuff
+class Destructure extends Expression {
+    constructor(public obj: Expression, public names: symbol[], public then: Expression) { super(); }
+    toString() { return "χ " + this.obj.toString(); }
+    checkExprType(env: Environment) {
+        // check the type of the object being `Destructure`d
+        const obj = this.obj.checkExprType(env);
+        if(!(obj instanceof Constructor)) {
+            throw new Error(`${this.obj.toString()} does not have fields, it is: ${obj.toString()}`);
+        }
+        // get the field types from the constructor signature
+        const fieldTypes = obj.signature.constructors[obj.cons]!;
+        if(fieldTypes.length != this.names.length) {
+            throw new Error(`Wrong number of bindings (expected ${fieldTypes.length}, got ${this.names.length})`);
+        }
+        // do the bindings...
+        const table: SymTable = {};
+        const seen = new Set<symbol>(); // stop people from sneakily putting the same symbol twice
+        this.names.forEach((name, i) => {
+            if(seen.has(name)) throw new Error(`Duplicate field binding: ${name.description}`);
+            seen.add(name);
+            table[name] = new OpaqueValue(name.toString(), () => fieldTypes[i]!.tryNormalize());
+        });
+        const innerEnv = new Environment(env, table);
+        return this.then.checkExprType(innerEnv);
+    }
+    evalExpr(env: Environment) {
+        // to evaluate `Destructure`, first evaluate the object
+        const obj = this.obj.evalExpr(env);
+        if(!(obj instanceof Obj)) throw new Error(`${this.obj.toString()} is not an object, it is: ${obj.getType().toString()}`);
+        if(obj.fields.length != this.names.length) throw new Error(`Wrong number of bindings (expected ${obj.fields.length}, got ${this.names.length})`);
+        // bind each field...
+        const table: SymTable = {};
+        obj.fields.forEach((field, i) => {
+            // add the field under the given name
+            table[this.names[i]!] = field;
+        });
+        const innerEnv = new Environment(env, table);
+        return this.then.evalExpr(innerEnv);
+    }
+}
+
+// great! but this isn't very useful when we don't already know the object's type
+// it would be better if there was some way to run a different thing depending on which constructor was used
+// in fact, pattern matching is pretty essential, so let's try to implement it!
+// we'll actually need one more class first to help infer the input type
+type SomeConstructors = Record<symbol, (Value[] | undefined)>;
+class BlueprintData extends Data {
+    constructor(public constructors: SomeConstructors) { super(); }
+    toString(verbose: boolean) {
+        const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
+        if(verbose) {
+            // make the inner items non-verbose
+            return `β (${myKeys.map(x => `${x.description}${this.constructors[x] ? (this.constructors[x].length ? `<${this.constructors[x]!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`).join(", ")})`;
+        } else {
+            return `β (${myKeys.map(x => x.description).join(", ")})`;
+        }
+    }
+}
+class Blueprint extends Value {
+    constructor(public constructors: SomeConstructors) { super(new BlueprintData(constructors)); }
+    assignableTo(other: Value) {
+        if(!(other instanceof Signature || other instanceof Blueprint)) return false;
+        const my = Reflect.ownKeys(this.constructors) as symbol[], theirs = Reflect.ownKeys(other.constructors) as symbol[];
+        // I need to have every key they have, and it needs to be the same
+        return theirs.every(
+            key => my.includes(key)
+                && this.constructors[key]!.length == other.constructors[key]!.length
+                && this.constructors[key]!.every((x, i) => {
+                    return x.tryNormalize().assignableTo(other.constructors[key]![i]!);
+                })
+        );
+    }
+    assignableFrom(other: Value) {
+        // any object can be assigned to a `Blueprint` if its constructors are appropriate
+        const generalized = other.trySignature();
+        if(!(generalized instanceof Signature)) return false;
+        const theirs = Reflect.ownKeys(this.constructors) as symbol[], my = Reflect.ownKeys(generalized.constructors) as symbol[];
+        return theirs.every(
+            key => my.includes(key)
+                && this.constructors[key]
+                ? (this.constructors[key]!.length == generalized.constructors[key]!.length
+                    && this.constructors[key]!.every((x, i) => {
+                        return x.tryNormalize().assignableTo(generalized.constructors[key]![i]!);
+                    }))
+                : true
+        );
+    }
+}
+class Pattern extends Expression {
+    constructor(public object: Expression, public cases: Record<symbol, Expression>) { super(); }
+    toString() { return `μ ${this.object.toString()}`; }
+    checkExprType(env: Environment) {
+        const myCases = Reflect.ownKeys(this.cases) as symbol[];
+        if(!myCases.length) throw new Error("No cases");
+        const type = this.object.checkExprType(env).prune();
+        // determine which constructors are valid, required, and selected.
+        let validConstructors: Set<symbol> | undefined;
+        let requiredConstructors: symbol[] | undefined;
+        let selectedConstructor: symbol | undefined;
+        if(type instanceof Unknown) {
+            // attempt to bind `type` to an appropriate `Blueprint`
+            // the inner fields will be temporarily replaced by nothings
+            const fields: SomeConstructors = {};
+            for(const c of myCases) fields[c] = undefined;
+            type.bind(new Blueprint(fields));
+        } else if(type instanceof Constructor) {
+            validConstructors = new Set(Reflect.ownKeys(type.signature.constructors) as symbol[]);
+            requiredConstructors = [type.cons];
+            selectedConstructor = type.cons;
+        } else if(type instanceof Specification) {
+            validConstructors = new Set(Reflect.ownKeys(type.factory.constructors()) as symbol[]);
+            requiredConstructors = [...validConstructors];
+        } else {
+            throw new Error(`${this.object.toString()} is not pattern-matchable, it is: ${type.toString()}`);
+        }
+        // check for duplicate and invalid arms
+        const seen = new Set<symbol>();
+        for(const arm of myCases) {
+            if(seen.has(arm)) throw new Error("Duplicate case");
+            seen.add(arm);
+            if(validConstructors && !validConstructors.has(arm)) {
+                throw new Error(`Invalid constructor: ${arm.description}`);
+            }
+        }
+        // check exhaustiveness
+        for(const cons of requiredConstructors ?? []) {
+            if(!seen.has(cons)) {
+                throw new Error(`Non-exhaustive match: missing ${cons.description}`);
+            }
+        }
+        // if we already inferred which constructor is selected, then
+        // there's not really any point in actually checking the match
+        // we know what it's going to be
+        if(selectedConstructor) {
+            return this.cases[selectedConstructor]!.checkExprType(env);
+        }
+        // else, type-check all branches
+        const results = myCases.map(arm => this.cases[arm]!.checkExprType(env));
+        // generalize the result types as necessary
+        let resultType = results[0]!;
+        results.slice(1).forEach((bodyType, i) => {
+            if(!bodyType.coercesTo(resultType)) {
+                const generalized = resultType.tryGeneralize();
+                if(bodyType.coercesTo(generalized)) {
+                    resultType = generalized;
+                } else {
+                    throw new Error(`First arm's type is ${resultType.toString()}, but type of arm #${i} is ${bodyType.toString()}`);
+                }
+            }
+        });
+        return resultType;
+    }
+    evalExpr(env: Environment) {
+        // this is comically short compared to the monstrosity above it
+        const object = this.object.evalExpr(env);
+        if(!(object instanceof Obj)) throw new Error(`${this.object.toString()} is not an object, it is: ${object.toString()}`);
+        const arm = this.cases[object.cons];
+        if(!arm) throw new Error(`The constructor ${object.cons.description} didn't match any arm`);
+        // evaluate the appropriate arm
+        return arm.evalExpr(env);
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////
+// this area will be used to run tests.
+// first, defining some variables...
+const letTest = new Let(
+    Symbol.for("foo"), new OpaqueExpr("cat", new OpaqueType("animal")),
+    new Identifier(Symbol.for("foo"))
+);
+letTest.debug();
+// but what happens when something is defined to be itself?
+const myselfTest = new Let(Symbol.for("myself"), new Identifier(Symbol.for("myself")), new Identifier(Symbol.for("myself")));
+myselfTest.debug();
+// it turns out that kinda just works
+// weird...
+
+// let's test defining a function!
+const lambdaTest = new Lambda(Symbol.for("x"), new Identifier(Symbol.for("x")));
+lambdaTest.debug();
+const callingTest = new Call(lambdaTest, new OpaqueExpr("cat", new OpaqueType("animal")));
+callingTest.debug();
+const callingTest2 = new Let(
+    Symbol.for("id"), lambdaTest,
+    new Call(new Identifier(Symbol.for("id")), new OpaqueExpr("cat", new OpaqueType("animal")))
+);
+callingTest2.debug();
+
+// some more complicated functions...
+// this one takes two arguments then returns the first
+const firstOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("x"))));
+firstOne.debug();
+// while this one takes two arguments and returns the second
+const secondOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("y"))));
+secondOne.debug();
+// let's see how they specialize when given an argument...
+const partialApplication1 = new Call(firstOne, new OpaqueExpr("cat", new OpaqueType("animal")));
+partialApplication1.debug();
+const partialApplication2 = new Call(secondOne, new OpaqueExpr("cat", new OpaqueType("animal")));
+partialApplication2.debug();
+// ... and when they're fully applied...
+const fullApplication1 = new Call(partialApplication1, new OpaqueExpr("triangle", new OpaqueType("shape")));
+fullApplication1.debug();
+const fullApplication2 = new Call(partialApplication2, new OpaqueExpr("triangle", new OpaqueType("shape")));
+fullApplication2.debug();
+// everything works as desired!
+// let's test some higher-order functions, too
+const callMe = new Lambda(
+    Symbol.for("f"), new Lambda(Symbol.for("x"), new Call(
+        new Identifier(Symbol.for("f")), new Identifier(Symbol.for("x"))
+    ))
+);
+callMe.debug();
+// it does some cool inference, and it works!
+// but this one doesn't:
+/*const callMeOnMe = new Lambda(
+    Symbol.for("f"), new Call(new Identifier(Symbol.for("f")), new Identifier(Symbol.for("f")))
+);*/
+
+// what happens when you call a function recursively?
+// it throws "I'm going to loop myself! is already bound"
+// and if you bypass that check then it throws a stack overflow
+/*const onMe = new Let(
+    Symbol.for("I'm going to loop myself!"), new Lambda(
+        Symbol.for("x"), new Call(new Identifier(Symbol.for("I'm going to loop myself!")), new Identifier(Symbol.for("x")))
+    ),
+    new Identifier(Symbol.for("I'm going to loop myself!"))
+);
+const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
+
+// try making some booleans
+const bool = new Factory(Symbol.for("Bool"), () => ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
+bool.debug();
 const _true = new Construct(bool, Symbol.for("true"), []);
 _true.debug(); / Θ : Ξ true : Λ Bool /
 const _false = new Construct(bool, Symbol.for("false"), []);
 _false.debug(); / Θ : Ξ false : Λ Bool /
+
 // and what about a class to hold a bool?
 const boolHolder = new Factory(Symbol.for("BoolHolder"), () => ({[Symbol.for("mk")]: [bool]}));
 boolHolder.debug(); / Λ BoolHolder /
@@ -585,10 +752,10 @@ const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
     [_true]
 ));
 // this works, and automagically infers the needed type (the number here is just an arbitrary ID)
-callMkTrueOnIt.debug(); / λ : *Γ 6 (mk<Δ Bool>) -> Δ † 6 /
+callMkTrueOnIt.debug(); / λ : *Γ † 4 (mk<Ξ true : Δ Bool>) -> Ξ mk : Δ † 4 /
 new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Λ Bool> : Ξ mk : Λ BoolHolder /
 
-// how 'bout another type? here's a few `Maybe` for ya, straight out of Haskell
+// how 'bout another type? here's a few `Maybe`s for ya, straight out of Haskell
 // this is a lambda that returns a factory... a factory factory if you will
 const maybe = new Lambda(Symbol.for("x"), new Factory(
     Symbol.for("Maybe"),
@@ -597,7 +764,7 @@ const maybe = new Lambda(Symbol.for("x"), new Factory(
         [Symbol.for("just")]: [new Identifier(Symbol.for("x"))]
     })
 ));
-maybe.debug(); / λ : ? x -> Γ /
+maybe.debug(); / λ : ? x -> Γ Maybe (nothing, just<? x>) /
 const callMeMaybe = new Construct(new Call(maybe, bool), Symbol.for("just"), [_true]);
 callMeMaybe.debug(); / Θ <Θ : Ξ true : Λ Bool> : Ξ just : Λ Maybe /
 // it works! but it's kind of annoying to pass a parameter like that...
@@ -640,57 +807,18 @@ const _0 = new Construct(nat, Symbol.for("zero"), []);
 _0.debug();
 const _1 = new Construct(nat, Symbol.for("succ"), [_0]);
 _1.debug();
-
-// these fields are cool and all, but right now they're kinda pointless
-// let's add a way to access them!
-// it will expect a particular `Constructor`, because otherwise how do you dereference stuff
-class Destructure extends Expression {
-    constructor(public obj: Expression, public names: symbol[], public then: Expression) { super(); }
-    toString() { return "TODO: find a good representation for this one"; }
-    checkExprType(env: Environment) {
-        // SLOP!
-        // check the type of the object being `Destructure`d
-        const obj = this.obj.checkExprType(env).prune();
-        if(!(obj instanceof Constructor)) {
-            throw new Error(`${this.obj.toString()} does not have fields, it is: ${obj.toString()}`);
-        }
-        // get the field types from the constructor signature
-        const fieldTypes = obj.signature.constructors[obj.cons]!;
-        if(fieldTypes.length != this.names.length) {
-            throw new Error(`Wrong number of bindings (expected ${fieldTypes.length}, got ${this.names.length})`);
-        }
-        // do the bindings...
-        const table: SymTable = {};
-        const seen = new Set<symbol>(); // stop people from sneakily putting the same symbol twice
-        this.names.forEach((name, i) => {
-            if(seen.has(name)) throw new Error(`Duplicate field binding: ${name.description}`);
-            seen.add(name);
-            table[name] = new OpaqueValue(name.toString(), () => fieldTypes[i]!.tryNormalize());
-        });
-        const innerEnv = new Environment(env, table);
-        return this.then.checkExprType(innerEnv);
-    }
-    evalExpr(env: Environment) {
-        // to evaluate `Destructure`, first evaluate the object
-        const obj = this.obj.evalExpr(env);
-        if(!(obj instanceof Obj)) throw new Error(`${this.obj.toString()} is not an object, it is: ${obj.getType().toString()}`);
-        if(obj.fields.length != this.names.length) throw new Error(`Wrong number of bindings (expected ${obj.fields.length}, got ${this.names.length})`);
-        // bind each field...
-        const table: SymTable = {};
-        obj.fields.forEach((field, i) => {
-            // add the field under the given name
-            table[this.names[i]!] = field;
-        });
-        const innerEnv = new Environment(env, table);
-        return this.then.evalExpr(innerEnv);
-    }
-}
+const _2 = new Construct(nat, Symbol.for("succ"), [_1]);
+_2.debug();
 
 // let's try getting some fields!
 const basicClass = new Construct(boolHolder, Symbol.for("mk"), [_true]);
 basicClass.debug();
 const soTrue = new Destructure(basicClass, [Symbol.for("what")], new Identifier(Symbol.for("what")));
-soTrue.debug();
-// great! but this isn't very useful when we don't already know the object's type
-// it would be better if there was some way to run a different thing depending on which constructor was used
-// in fact, pattern matching is pretty essential, so let's try to implement it soon
+soTrue.debug(); / Θ : Ξ true : Δ Bool /
+const not = new Lambda(Symbol.for("b"), new Pattern(new Identifier(Symbol.for("b")), {
+    [Symbol.for("true")]: _false,
+    [Symbol.for("false")]: _true
+}));
+not.debug(); / λ : *β (true<?>, false<?>) -> Δ Bool /
+const flipIt = new Call(not, _true);
+flipIt.debug(); / Θ : Ξ zero : Δ Bool /
