@@ -222,7 +222,8 @@ class Let extends Expression {
             }
         }
         // this is the patching part
-        return this.then.evalExpr(newEnv.and(this.name, newVal));
+        newEnv.bindings[this.name] = newVal; // update the binding in-place instead of making a new one
+        return this.then.evalExpr(newEnv);
     }
 }
 // and, of course, we need a way to get the variables back out too
@@ -269,8 +270,15 @@ class FuncData extends Data {
     toString() { return "λ"; }
 }
 class Func extends Value {
+    // `Func` caches its context, for 2 reasons:
+    // 1. faster
+    // 2. if it gets involved in recursion, avoids infinite loop of re-checking the same type
+    private cache?: Value;
     constructor(public lambda: Lambda, public context: Environment) {
-        super(new FuncData(lambda.argument, lambda.body, context), () => lambda.checkExprType(context));
+        super(new FuncData(lambda.argument, lambda.body, context), () => {
+            if(!this.cache) this.cache = lambda.checkExprType(context);
+            return this.cache;
+        });
     }
 }
 class Lambda extends Expression {
@@ -330,7 +338,7 @@ class Call extends Expression {
     evalExpr(env: Environment) {
         // to evaluate a `Call` expression, add the argument to the context then evaluate the body
         const func = this.func.evalExpr(env);
-        if(!(func instanceof Func)) throw new Error(`${this.func.toString()} is not callable`);
+        if(!(func instanceof Func)) throw new Error(`${this.func.toString()} is not callable, it is: ${func.toString()}`);
         const arg = this.argument.evalExpr(env);
         const newEnv = func.context.and(func.lambda.argument, arg);
         return func.lambda.body.evalExpr(newEnv);
@@ -374,8 +382,13 @@ class ClassData extends Data {
     toString() { return "Λ " + this.id.description!; }
 }
 class Class extends Value {
+    // this caches its type for the same reason as `Func`
+    private cache?: Value;
     constructor(public factory: Factory, public context: Environment) {
-        super(new ClassData(factory.id, factory.constructors(), context), () => factory.checkExprType(context));
+        super(new ClassData(factory.id, factory.constructors(), context), () => {
+            if(!this.cache) this.cache = factory.checkExprType(context);
+            return this.cache;
+        });
     }
     assignableTo(other: Value) {
         return other instanceof Class && this.context == other.context && this.factory == other.factory;
@@ -983,20 +996,23 @@ nothin.debug(); / Θ : Ξ zero : Δ Nat /
 const justOne = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("just"), [_1]));
 justOne.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
 
-// ok idk if this is going to work
+// the most complex function I've written yet.
 const isItEven = new Let(Symbol.for("is it even?"), new Lambda(Symbol.for("num"), new Pattern(new Identifier(Symbol.for("num")), undefined, {
-    [Symbol.for("zero")]: _true,
+    [Symbol.for("zero")]: _true, // 0 is even...
     [Symbol.for("succ")]: new Destructure(
-        new Identifier(Symbol.for("num")), [Symbol.for("pred")],
-        new Pattern(new Identifier(Symbol.for("pred")), undefined, {
-            [Symbol.for("zero")]: _false,
+        new Identifier(Symbol.for("num")), [Symbol.for("num-1")],
+        new Pattern(new Identifier(Symbol.for("num-1")), undefined, {
+            [Symbol.for("zero")]: _false, // ... but 1 is not.
             [Symbol.for("succ")]: new Destructure(
-                new Identifier(Symbol.for("pred")), [Symbol.for("pred^2")],
-                new Call(new Identifier(Symbol.for("is it even?")), new Identifier(Symbol.for("pred^2")))
+                new Identifier(Symbol.for("num-1")), [Symbol.for("num-2")],
+                // if n > 2, then its parity equals (it - 2)'s parity
+                new Call(new Identifier(Symbol.for("is it even?")), new Identifier(Symbol.for("num-2")))
             )
         })
     )
 })), new Identifier(Symbol.for("is it even?")));
-isItEven.debug();
+isItEven.debug(); / λ : *β (zero<?>, succ<*β (zero<?>, succ<…>)>) -> Δ Bool /
 const is1Even = new Call(isItEven, _1);
-is1Even.debug();
+is1Even.debug(); / Θ : Ξ false : Δ Bool /
+const is2Even = new Call(isItEven, _2);
+is2Even.debug(); / Θ : Ξ true : Δ Bool /
