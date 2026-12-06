@@ -194,15 +194,35 @@ class Let extends Expression {
         const innerEnv = this.addPlaceholder(() => myUnknown, env);
         const myValue = this.value.checkExprType(innerEnv);
         // patch it back in!
-        if(myValue != myUnknown) myUnknown.bind(myValue);
+        if(myValue != myUnknown) {
+            // wait, actually, before patching it back in, check whether it already got patched in earlier
+            if(myUnknown.binding) {
+                if(!myUnknown.unifiesWith(myValue)) {
+                    throw new Error(`Recursive definition ${this.name.description} has incompatible types`);
+                }
+            } else {
+                myUnknown.bind(myValue);
+            }
+        }
         return this.then.checkExprType(this.addPlaceholder(() => myValue, env));
     }
     evalExpr(env: Environment) {
-        // to evaluate a `Let` expression, first add its variable to the environment...
-        const newVal = this.value.evalExpr(this.addPlaceholder(() => new Unknown(this.name), env)); // this part is necessary for recursion
-        const newEnv = env.and(this.name, newVal);
-        // ... then evaluate the "something else"
-        return this.then.evalExpr(newEnv);
+        // basically do the same back-patching thing
+        const myUnknown = new Unknown(this.name);
+        const newEnv = this.addPlaceholder(() => myUnknown, env);
+        const newVal = this.value.evalExpr(newEnv);
+        const myValue = newVal.getType();
+        if(myValue != myUnknown) {
+            if(myUnknown.binding) {
+                if(!myUnknown.unifiesWith(myValue)) {
+                    throw new Error(`Recursive definition ${this.name.description} has incompatible types`);
+                }
+            } else {
+                myUnknown.bind(myValue);
+            }
+        }
+        // this is the patching part
+        return this.then.evalExpr(newEnv.and(this.name, newVal));
     }
 }
 // and, of course, we need a way to get the variables back out too
@@ -285,7 +305,7 @@ class Call extends Expression {
     constructor(public func: Expression, public argument: Expression) { super(); }
     toString() { return `${this.func.toString()} (${this.argument.toString()})`; }
     checkExprType(env: Environment) {
-        const func = this.func.checkExprType(env);
+        const func = this.func.checkExprType(env).prune();
         const arg = this.argument.checkExprType(env);
         // we don't know whether this is a function or an unknown thing...
         if(func instanceof Unknown) {
@@ -345,7 +365,7 @@ class Signature extends Value {
     // so, no `specialize`.
     constructor(public id: symbol, public constructors: Record<symbol, Value[]>, public inst: Specification) { super(new SignatureData(id, constructors)); }
     assignableTo(other: Value) {
-        return new Blueprint(this.constructors).assignableTo(other);
+        return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
 }
 // these next two are very analogous to `FuncData` and `Func`
@@ -366,10 +386,10 @@ class Class extends Value {
 // it's kind of like if `Factory` was a type, but also kinda not...
 // idk how to describe it well
 class Specification extends Value {
-    constructor(public factory: Factory) { super(new Mystery(factory.id.description!)); }
+    constructor(public factory: Factory, public getSignature: () => Signature) { super(new Mystery(factory.id.description!)); }
     toString() { return "Δ " + this.factory.id.description!; }
     assignableTo(other: Value) {
-        return other instanceof Specification && this.factory == other.factory;
+        return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
 }
 
@@ -385,7 +405,8 @@ class Factory extends Expression {
         for(const key of myKeys) {
             constructors[key] = ctor[key]!.map(expr => expr.checkExprType(env));
         }
-        return new Signature(this.id, constructors, new Specification(this));
+        const s = new Signature(this.id, constructors, new Specification(this, () => s));
+        return s;
     }
     evalExpr(env: Environment) {
         // this is literally the same as `Lambda.evalExpr` but with `Func` changed to `Class`
@@ -403,9 +424,7 @@ class Constructor extends Value {
     constructor(public signature: Signature, public cons: symbol) { super(new ConsData(signature, cons), () => this.spec); }
     get spec() { return this.signature.inst; } // a handy helper
     assignableTo(other: Value) {
-        if(other instanceof Specification) return this.spec.assignableTo(other);
-        if(other instanceof Constructor) return this.cons == other.cons && this.spec.assignableTo(other.spec);
-        return false;
+        return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
     fields() {
         return this.spec.factory.constructors()[this.cons]!;
@@ -435,7 +454,7 @@ class Obj extends Value {
 }
 class Construct extends Expression {
     constructor(public cls: Expression, public cons: symbol, public fields: Expression[]) { super(); }
-    toString() { return `ζ ${this.cls.toString()}.${this.cons.description}`; }
+    toString() { return `ζ (${this.cls.toString()}).${this.cons.description}`; }
     checkExprType(env: Environment) {
         // `Construct` evaluates to `Obj`, meaning that its type should be `Class`...
         // it's potentially dangerous to simply evaluate `this.cls`, though.
@@ -527,7 +546,7 @@ class BlueprintData extends Data {
             // make the inner items non-verbose
             return `β (${myKeys.map(x => `${x.description}${this.constructors[x] != undefined ? (this.constructors[x].length ? `<${this.constructors[x]!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`).join(", ")})`;
         } else {
-            return `β (${myKeys.map(x => x.description).join(", ")})`;
+            return `β (${myKeys.map(x => `${x.description}${this.constructors[x] != undefined ? (this.constructors[x].length ? `<…>` : "") : "<?>"}`).join(", ")})`;
         }
     }
 }
@@ -537,45 +556,94 @@ class Blueprint extends Value {
         if(!(cons in this.constructors)) throw new Error(`This blueprint doesn't have a constructor named ${cons.description}`);
         return new Fields(cons, this.constructors[cons], (fields) => { this.constructors[cons] = fields; });
     }
-    fieldFits(actual: Value, required: Value): boolean {
-        const a = actual.tryNormalize(), r = required.tryNormalize();
-        if(a == r) return true;
-        if(a instanceof Unknown) return a.unifiesWith(r);
-        if(r instanceof Unknown) return r.unifiesWith(a.tryGeneralize());
-        // if no `Unknown`s are encountered, just proceed normally
-        return a.assignableTo(r);
-    }
     assignableFrom(other: Value) {
-        const signature = other.trySignature();
-        if(!(signature instanceof Signature)) return false;
-        const requiredKeys = Reflect.ownKeys(this.constructors) as symbol[];
-        return requiredKeys.every(key => {
-            // must have all constructors
-            const available = new Set(Reflect.ownKeys(signature.constructors));
-            if(!available.has(key)) return false;
-            const required = this.constructors[key];
-            // if we don't know what fields there are, then we'll just assume everything works...
-            if(required == undefined) return true;
-            // ... but otherwise, make sure it checks out
-            const actual = signature.constructors[key]!;
-            if(required.length != actual.length) return false;
-            return required.every((field, i) => this.fieldFits(actual[i]!, field));
-        });
+        return structurallyAssignable(other, this); // this is part of the United Class Federation, see below
     }
-    assignableTo(other: Value) {
+    assignableTo(other: Value): boolean {
         // basically the reverse process of `assignableFrom`
-        if(!(other instanceof Signature || other instanceof Blueprint)) { return false; }
-        const requiredKeys = Reflect.ownKeys(other.constructors) as symbol[];
-        return requiredKeys.every(key => {
-            const available = new Set(Reflect.ownKeys(this.constructors));
-            if(!available.has(key)) return false;
-            const actual = this.constructors[key], required = other.constructors[key];
-            if(required == undefined) return true;
-            if(actual == undefined) return false;
-            if(actual.length != required.length) return false;
-            return actual.every((field, i) => this.fieldFits(field, required[i]!));
-        });
+        if(!(other instanceof Signature || other instanceof Blueprint)) return false;
+        return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
+}
+
+// `Constructor`s, `Specification`s, `Signature`s, and `Blueprint`s are all pretty similar
+// but they're also kinda different.
+// we really need a way to compare them
+// but because they can be recursive, we first need to make sure we don't get stuck in loops
+type TypeComparisonPairs = Map<Value, Set<Value>>; // this will store which `Value`s have been compared already
+// this function keeps track of which values have been compared
+// the `Value` on the left of `TypeComparisonPairs` is what we're comparing, and the `Set<Value>` is what
+// it's already been compared to
+function comparePair(source: Value, target: Value, seen: TypeComparisonPairs) {
+    let targets = seen.get(source);
+    if(targets?.has(target)) return true;
+    if(!targets) {
+        targets = new Set<Value>();
+        seen.set(source, targets);
+    }
+    targets.add(target);
+    return false;
+}
+// this checks 
+function compareConstructorMaps(sourceOwner: Value, source: SomeConstructors, targetOwner: Value, target: SomeConstructors, seen: TypeComparisonPairs) {
+    if(comparePair(sourceOwner, targetOwner, seen)) return true; // yeah, we got that one already.
+    const available = new Set(Reflect.ownKeys(source));
+    for(const constructor of Reflect.ownKeys(target) as symbol[]) {
+        if(!available.has(constructor)) return false;
+        const actualFields = source[constructor], requiredFields = target[constructor];
+        // this means that the `target` was a `Blueprint` and didn't give a requirement for the fields
+        if(requiredFields == undefined) continue;
+        // this means the `source` was a `Blueprint` and doesn't know what its fields are yet
+        // meaning that we have to assume it doesn't match
+        if(actualFields == undefined) return false;
+        // ok, no blue prince. let's get to comparing them.
+        if(actualFields.length != requiredFields.length) return false;
+        for(let i = 0; i < requiredFields.length; i++) {
+            if(!structurallyAssignable(actualFields[i]!, requiredFields[i]!, seen)) return false;
+        }
+    }
+    return true;
+}
+function structurallyAssignable(actual: Value, required: Value, seen: TypeComparisonPairs = new Map()): boolean {
+    const source = actual.prune(), target = required.prune();
+    if(source == target) return true;
+    // we already have `unifiesWith` to deal with any `Unknown`s that might be in the way
+    if(source instanceof Unknown) return source.unifiesWith(target);
+    if(target instanceof Unknown) return target.unifiesWith(source);
+    // this table describes ALL the ways that `Constructor`, `Specification`, `Signature`, and `Blueprint`
+    // can match up with each other
+    if(source instanceof Constructor) {
+        if(target instanceof Constructor) {
+            return source.cons == target.cons && source.spec.factory == target.spec.factory;
+        } else if(target instanceof Specification) {
+            return source.spec.factory == target.factory;
+        } else if(target instanceof Blueprint || target instanceof Signature) {
+            return compareConstructorMaps(source.signature, source.signature.constructors, target, target.constructors, seen);
+        }
+        return false;
+    } else if(source instanceof Specification) {
+        if(target instanceof Specification) {
+            return source.factory == target.factory;
+        } else if(target instanceof Blueprint || target instanceof Signature) {
+            const signature = source.getSignature();
+            return compareConstructorMaps(signature, signature.constructors, target, target.constructors, seen);
+        }
+        return false;
+    } else if(source instanceof Signature) {
+        if(target instanceof Specification) {
+            return source.inst.factory == target.factory;
+        } else if(target instanceof Blueprint || target instanceof Signature) {
+            return compareConstructorMaps(source, source.constructors, target, target.constructors, seen);
+        }
+        return false;
+    } else if(source instanceof Blueprint) {
+        if(target instanceof Blueprint || target instanceof Signature) {
+            return compareConstructorMaps(source, source.constructors, target, target.constructors, seen);
+        }
+        return false;
+    }
+    // fall back to normal assignability
+    return source.assignableTo(target);
 }
 
 // these fields are cool and all, but right now they're kinda pointless
@@ -689,7 +757,7 @@ class Pattern extends Expression {
             // for each branch, we know what the type of the match expression is whatever the case is
             // how we deal with that depends on what the expression is to begin with
             // for a `Specification`, we want to create a `Constructor` of the appropriate type
-            const narrowedType = type instanceof Specification ? new Constructor(type.factory.checkExprType(env), arm)
+            const narrowedType = type instanceof Specification ? new Constructor(type.getSignature(), arm)
                 : type instanceof Constructor ? new Constructor(type.signature, arm)
                 : blueprint ? blueprint.pickConstructor(arm)
                 : type;
@@ -914,3 +982,21 @@ const nothin = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("no
 nothin.debug(); / Θ : Ξ zero : Δ Nat /
 const justOne = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("just"), [_1]));
 justOne.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
+
+// ok idk if this is going to work
+const isItEven = new Let(Symbol.for("is it even?"), new Lambda(Symbol.for("num"), new Pattern(new Identifier(Symbol.for("num")), undefined, {
+    [Symbol.for("zero")]: _true,
+    [Symbol.for("succ")]: new Destructure(
+        new Identifier(Symbol.for("num")), [Symbol.for("pred")],
+        new Pattern(new Identifier(Symbol.for("pred")), undefined, {
+            [Symbol.for("zero")]: _false,
+            [Symbol.for("succ")]: new Destructure(
+                new Identifier(Symbol.for("pred")), [Symbol.for("pred^2")],
+                new Call(new Identifier(Symbol.for("is it even?")), new Identifier(Symbol.for("pred^2")))
+            )
+        })
+    )
+})), new Identifier(Symbol.for("is it even?")));
+isItEven.debug();
+const is1Even = new Call(isItEven, _1);
+is1Even.debug();
