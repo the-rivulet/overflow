@@ -640,17 +640,8 @@ class Destructure extends Expression {
 // great! but this isn't very useful when we don't already know the object's type
 // it would be better if there was some way to run a different thing depending on which constructor was used
 // in fact, pattern matching is pretty essential, so let's try to implement it!
-const matchSymbol = Symbol("$");
-class MatchedObject extends Expression {
-    // this is a special identifier that gets used inside of `Pattern` to denote the matched expression
-    // this is sometimes necessary because the match-expression could be longer than a single identifier
-    // also it just saves space
-    toString() { return "$"; }
-    checkExprType(env: Environment) { return env.get(matchSymbol).getType(); }
-    evalExpr(env: Environment) { return env.get(matchSymbol); }
-}
 class Pattern extends Expression {
-    constructor(public object: Expression, public cases: Record<symbol, Expression>) { super(); }
+    constructor(public object: Expression, public bindTo: symbol | undefined, public cases: Record<symbol, Expression>) { super(); }
     toString() { return `μ ${this.object.toString()}`; }
     checkExprType(env: Environment) {
         const myCases = Reflect.ownKeys(this.cases) as symbol[];
@@ -702,7 +693,11 @@ class Pattern extends Expression {
                 : type instanceof Constructor ? new Constructor(type.signature, arm)
                 : blueprint ? blueprint.pickConstructor(arm)
                 : type;
-            const newEnv = env.and(matchSymbol, new OpaqueValue("$", () => narrowedType));
+            const newEnv = this.bindTo
+            ? env.and(this.bindTo, new OpaqueValue(this.bindTo.description!, () => narrowedType))
+            : this.object instanceof Identifier
+            ? env.and(this.object.name, new OpaqueValue(this.object.name.description!, () => narrowedType))
+            : env;
             return this.cases[arm]!.checkExprType(newEnv);
         });
         // generalize the result types as necessary
@@ -737,7 +732,11 @@ class Pattern extends Expression {
         const arm = this.cases[object.cons];
         if(!arm) throw new Error(`The constructor ${object.cons.description} didn't match any arm`);
         // evaluate the appropriate arm, and add `matchSymbol` so the arm can see it
-        return arm.evalExpr(env.and(matchSymbol, object));
+        return arm.evalExpr(
+            this.bindTo ? env.and(this.bindTo, object)
+            : this.object instanceof Identifier ? env.and(this.object.name, object)
+            : env
+        );
     }
 }
 
@@ -897,21 +896,21 @@ const basicClass = new Construct(boolHolder, Symbol.for("mk"), [_true]);
 basicClass.debug();
 const soTrue = new Destructure(basicClass, [Symbol.for("what")], new Identifier(Symbol.for("what")));
 soTrue.debug(); / Θ : Ξ true : Δ Bool /
-const not = new Lambda(Symbol.for("b"), new Pattern(new Identifier(Symbol.for("b")), {
+const not = new Lambda(Symbol.for("b"), new Pattern(new Identifier(Symbol.for("b")), undefined, {
     [Symbol.for("true")]: _false,
     [Symbol.for("false")]: _true
 }));
 not.debug(); / λ : *β (true<?>, false<?>) -> Δ Bool /
 const flipIt = new Call(not, _true);
-flipIt.debug(); / Θ : Ξ zero : Δ Bool /
+flipIt.debug(); / Θ : Ξ false : Δ Bool /
 
 // what happens if I try to dereference a pattern?
-const numberOrZero = new Lambda(Symbol.for("n"), new Pattern(new Identifier(Symbol.for("n")), {
+const numberOrZero = new Lambda(Symbol.for("n"), new Pattern(new Identifier(Symbol.for("n")), undefined, {
     [Symbol.for("nothing")]: _0,
-    [Symbol.for("just")]: new Destructure(new MatchedObject(), [Symbol.for("x")], new Identifier(Symbol.for("x")))
+    [Symbol.for("just")]: new Destructure(new Identifier(Symbol.for("n")), [Symbol.for("x")], new Identifier(Symbol.for("x")))
 }));
-numberOrZero.debug();
+numberOrZero.debug(); / λ : *β (nothing<?>, just<*Δ Nat>) -> Δ Nat /
 const nothin = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("nothing"), []));
-nothin.debug();
+nothin.debug(); / Θ : Ξ zero : Δ Nat /
 const justOne = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("just"), [_1]));
-justOne.debug();
+justOne.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
