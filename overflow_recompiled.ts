@@ -8,7 +8,7 @@ abstract class Data {
 // sometimes there isn't a useful piece of data (for example if this is a placeholder)
 class Mystery extends Data {
     constructor(public description = "mystery") { super(); }
-    toString() { return "φ " + this.description; }
+    toString() { return "✦ " + this.description; }
 }
 
 // a value with its corresponding type. appears as the result of a finished evaluation.
@@ -20,7 +20,7 @@ abstract class Value {
     // a few types cause needless clutter so I remove them.
     toString(verbose = true): string {
         const t = this.getType().toString(verbose);
-        return `${this.data.toString(verbose)}${t == "Type" || t.startsWith("Γ") ? "" : " : " + t}`;
+        return `${this.data.toString(verbose)}${t == "Type" ? "" : " : " + t}`;
     }
     assignableTo(other: Value) { return this == other; }
     assignableFrom(other: Value) { return this == other; }
@@ -28,8 +28,8 @@ abstract class Value {
         return this instanceof Unknown ? this.resolve() : this;
     }
     coercesTo(other: Value) {
-        // handle unknowns first
         const source = this.prune(), target = other.prune();
+        if(source == target) return true;
         return source.assignableTo(target) || target.assignableFrom(source);
     }
     // subtly different from `coercesTo`. this one is a 2-way street.
@@ -73,12 +73,10 @@ class Unknown extends Value {
         return this.binding;
     }
     assignableFrom(other: Value) {
-        // anything can be assigned to an unbound `Unknown`
-        return this.binding ? this.binding.assignableFrom(other) : true;
+        return this.unifiesWith(other);
     }
     assignableTo(other: Value) {
-        // an unbound `Unknown` can be assigned to anything
-        return this.binding ? this.binding.assignableTo(other) : true;
+        return this.unifiesWith(other);
     }
     unifiesWith(other: Value) {
         if(this.binding) {
@@ -254,15 +252,39 @@ class FuncTypeData extends Data {
 }
 class FuncType extends Value {
     constructor(public argType: Value, public returnType: Value, public specialize: (input: Value) => Value = () => this.returnType) { super(new FuncTypeData(argType, returnType)); }
-    assignableTo(other: Value) {
-        return other instanceof FuncType
-            && this.argType.coercesTo(other.argType)
-            && this.returnType.coercesTo(other.returnType);
+    assignableTo(target: Value) {
+        if(!(target instanceof FuncType)) return false;
+        const requiredInput = target.argType.tryNormalize();
+        const acceptedInput = this.argType.prune().tryNormalize();
+        if(acceptedInput instanceof Unknown) {
+            if(acceptedInput != requiredInput) acceptedInput.bind(requiredInput);
+        } else if(!requiredInput.coercesTo(acceptedInput)) {
+            return false;
+        }
+        // recheck the implementation with the required input type
+        return this.specialize(requiredInput).assignableTo(target.returnType);
     }
     unifiesWith(other: Value) {
         return other instanceof FuncType
             && this.argType.unifiesWith(other.argType)
             && this.returnType.unifiesWith(other.returnType);
+    }
+}
+// helper for constructing a function type explicitly
+class FuncTypeLiteral extends Expression {
+    constructor(public argument: Expression, public result: Expression) { super(); }
+    toString() { return `(${this.argument.toString()} -> ${this.result.toString()})`; }
+    checkExprType(env: Environment) {
+    return new FuncType(
+        this.argument.checkExprType(env).tryNormalize(),
+        this.result.checkExprType(env).tryNormalize()
+    );
+}
+    evalExpr(env: Environment) {
+        return new FuncType(
+            this.argument.evalExpr(env),
+            this.result.evalExpr(env)
+        );
     }
 }
 class FuncData extends Data {
@@ -379,7 +401,7 @@ class Signature extends Value {
 // these next two are very analogous to `FuncData` and `Func`
 class ClassData extends Data {
     constructor(public id: symbol, public constructors: Record<symbol, Expression[]>, public context: Environment) { super(); }
-    toString() { return "Λ " + this.id.description!; }
+    toString() { return "Λ"; }
 }
 class Class extends Value {
     // this caches its type for the same reason as `Func`
@@ -597,7 +619,7 @@ function comparePair(source: Value, target: Value, seen: TypeComparisonPairs) {
     targets.add(target);
     return false;
 }
-// this checks 
+// this checks whether constructors are compatible
 function compareConstructorMaps(sourceOwner: Value, source: SomeConstructors, targetOwner: Value, target: SomeConstructors, seen: TypeComparisonPairs) {
     if(comparePair(sourceOwner, targetOwner, seen)) return true; // yeah, we got that one already.
     const available = new Set(Reflect.ownKeys(source));
@@ -617,6 +639,17 @@ function compareConstructorMaps(sourceOwner: Value, source: SomeConstructors, ta
     }
     return true;
 }
+// some extras for typeclasses!
+function compareTCRequirements(actual: TCSignature, required: TCSignature, seen: TypeComparisonPairs = new Map()) {
+    if(comparePair(actual, required, seen)) return true; // mhm, got that one already
+    const available = new Set(Reflect.ownKeys(actual.requirements));
+    for(const method of Reflect.ownKeys(required.requirements) as symbol[]) {
+        if(!available.has(method)) return false;
+        if(!actual.requirements[method]!.coercesTo(required.requirements[method]!)) return false;
+    }
+    return true;
+}
+// main hq of the United Class Federation
 function structurallyAssignable(actual: Value, required: Value, seen: TypeComparisonPairs = new Map()): boolean {
     const source = actual.prune(), target = required.prune();
     if(source == target) return true;
@@ -627,7 +660,7 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
     // can match up with each other
     if(source instanceof Constructor) {
         if(target instanceof Constructor) {
-            return source.cons === target.cons && structurallyAssignable(source.signature, target.signature, seen);
+            return source.cons == target.cons && structurallyAssignable(source.signature, target.signature, seen);
         } else if(target instanceof Specification) {
             return structurallyAssignable(source.signature, target.getSignature(), seen);
         } else if(target instanceof Blueprint || target instanceof Signature) {
@@ -657,6 +690,32 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
         }
         return false;
     }
+
+    // some cases for typeclass stuff too
+    if(source instanceof TCConstructor) {
+        if(target instanceof TCConstructor) {
+            return structurallyAssignable(source.signature, target.signature, seen)
+                && compareTCRequirements(source.tcSignature, target.tcSignature, seen);
+        } else if(target instanceof TCSpecification) {
+            return target.accepts(source, seen);
+        } else if(target instanceof TCSignature) {
+            return compareTCRequirements(source.tcSignature, target, seen);
+        }
+        return false;
+    } else if(source instanceof TCSpecification) {
+        if(target instanceof TCSpecification) {
+            return compareTCRequirements(source.getSignature(), target.getSignature(), seen);
+        } else if(target instanceof TCSignature) {
+            return compareTCRequirements(source.getSignature(), target, seen);
+        }
+        return false;
+    } else if(source instanceof TCSignature) {
+        if(target instanceof TCSignature) {
+            return compareTCRequirements(source, target, seen);
+        }
+        return false;
+    }
+
     // fall back to normal assignability
     return source.assignableTo(target);
 }
@@ -728,7 +787,7 @@ class Pattern extends Expression {
     toString() { return `μ ${this.object.toString()}`; }
     checkExprType(env: Environment) {
         const myCases = Reflect.ownKeys(this.cases) as symbol[];
-        if(!myCases.length) throw new Error("No cases");
+        if(!myCases.length) throw new Error(`No cases in pattern for ${this.object.toString()}`);
         const type = this.object.checkExprType(env).prune();
         // determine which constructors are valid, required, and selected.
         let validConstructors: Set<symbol> | undefined;
@@ -814,7 +873,7 @@ class Pattern extends Expression {
         if(!(object instanceof Obj)) throw new Error(`${this.object.toString()} is not an object, it is: ${object.toString()}`);
         const arm = this.cases[object.cons];
         if(!arm) throw new Error(`The constructor ${object.cons.description} didn't match any arm`);
-        // evaluate the appropriate arm, and add `matchSymbol` so the arm can see it
+        // evaluate the appropriate arm, and add the match symbol so the arm can see it
         return arm.evalExpr(
             this.bindTo ? env.and(this.bindTo, object)
             : this.object instanceof Identifier ? env.and(this.object.name, object)
@@ -840,23 +899,23 @@ const someBools = new Construct(makeMeANewList(), Symbol.for("cons"), [
 // but I think that can be automated a bit
 class GenericClass extends Expression {
     lambda: Lambda;
-    constructor(public className: symbol, public genericNames: symbol[], public constructors: Record<symbol, Expression[]>) {
+    constructor(public classMarker: symbol, public genericMarkers: symbol[], public constructors: Record<symbol, Expression[]>) {
         super();
         // slurp up the generics one by one...
-        let counter = 1, lambda = new Lambda(genericNames.at(-1)!, new Let(className, new Factory(Symbol(this.uppercaseName), constructors), new Identifier(className)));
-        while(counter < genericNames.length) {
+        let counter = 1, lambda = new Lambda(genericMarkers.at(-1)!, new Let(classMarker, new Factory(Symbol(this.uppercaseName), constructors), new Identifier(classMarker)));
+        while(counter < genericMarkers.length) {
             counter++;
-            lambda = new Lambda(genericNames.at(-counter)!, lambda);
+            lambda = new Lambda(genericMarkers.at(-counter)!, lambda);
         }
         this.lambda = lambda;
     }
-    private get uppercaseName() { return this.className.description![0]!.toUpperCase() + this.className.description!.slice(1); }
-    toString() { return `Ω ${this.uppercaseName}<${this.genericNames.map(x => x.description).join(", ")}>`; }
+    private get uppercaseName() { return this.classMarker.description![0]!.toUpperCase() + this.classMarker.description!.slice(1); }
+    toString() { return `Ω ${this.uppercaseName}<${this.genericMarkers.map(x => x.description).join(", ")}>`; }
     makeMeANewOne() {
         // ...then resolve them in the opposite order
-        let counter = 1, result = new Call(this.lambda, new Literal(new Unknown(this.genericNames[0]!)));
-        while(counter < this.genericNames.length) {
-            result = new Call(result, new Literal(new Unknown(this.genericNames[counter]!)))
+        let counter = 1, result = new Call(this.lambda, new Literal(new Unknown(this.genericMarkers[0]!)));
+        while(counter < this.genericMarkers.length) {
+            result = new Call(result, new Literal(new Unknown(this.genericMarkers[counter]!)))
             counter++;
         }
         return result;
@@ -869,6 +928,198 @@ class GenericClass extends Expression {
     }
 }
 
+// ok time for another layer of abstraction... TYPECLASSES!
+// they are not classes. and also aren't really types. they're more like interfaces.
+// they define named fields that a class can implement
+// actually, typeclasses *are* a lot like classes... which means I'll be making basically the same toolchain again
+class TCSigData extends Data {
+    constructor(public id: symbol, public requirements: Record<symbol, Value>) { super(); }
+    toString(verbose: boolean) {
+        const myKeys = Reflect.ownKeys(this.requirements) as symbol[];
+        if(verbose) {
+            return `Ր ${this.id.description!} (${myKeys.map(x => `${x.description}<${this.requirements[x]!.toString(false)}>`).join(", ")})`;
+        } else {
+            return `Ր ${this.id.description!} (${myKeys.map(x => `${x.description}<…>`).join(", ")})`;
+        }
+    }
+}
+class TCSignature extends Value {
+    constructor(public id: symbol, public requirements: Record<symbol, Value>, public inst: TCSpecification) { super(new TCSigData(id, requirements)); }
+    assignableTo(other: Value) {
+        return structurallyAssignable(this, other);
+    }
+}
+class TCData extends Data {
+    constructor(public id: symbol, public requirements: Record<symbol, Expression>, public context: Environment) { super(); }
+    toString() { return "Ը"; }
+}
+class Typeclass extends Value {
+    private cache?: Value;
+    constructor(public factory: TypeclassFactory, public context: Environment) {
+        super(new TCData(factory.id, factory.requirements, context), () => {
+            if(!this.cache) this.cache = factory.checkExprType(context);
+            return this.cache;
+        });
+    }
+    assignableTo(other: Value) {
+        return other instanceof Typeclass && this.context == other.context && this.factory == other.factory;
+    }
+}
+class TCSpecification extends Value {
+    constructor(public factory: TypeclassFactory, public context: Environment, public getSignature: () => TCSignature) { super(new Mystery(factory.id.description!)); }
+    toString() { return "Թ " + this.factory.id.description!; }
+    assignableTo(other: Value) {
+        return structurallyAssignable(this, other);
+    }
+    for(classType: Value) {
+        const normalized = classType instanceof Signature ? classType.inst : classType.tryNormalize();
+        return this.factory.checkExprType(this.context, normalized);
+    }
+    accepts(implementation: TCConstructor, seen: TypeComparisonPairs = new Map()) {
+        const required = this.for(implementation.signature.inst);
+        return required instanceof TCSignature && compareTCRequirements(implementation.tcSignature, required, seen);
+    }
+}
+class Self extends Value {
+    constructor(public name: symbol) {
+        super(new Mystery(name.description));
+    }
+    toString() {
+        return "$";
+    }
+}
+class TypeclassFactory extends Expression {
+    // typeclasses are actually a lot like classes
+    // maybe that's the reason for the name...
+    constructor(public id: symbol, public classMarker: symbol | undefined, public requirements: Record<symbol, Expression>) { super(); }
+    toString() { return "Ֆ " + this.id.description; }
+    checkExprType(env: Environment, classType?: Value) {
+        const ctor = this.requirements;
+        const myKeys = Reflect.ownKeys(ctor) as symbol[];
+        const requirements: Record<symbol, Value> = {};
+        // optionally, an explicit type for the placeholder can be passed in
+        // (this is what `TCSpecification.for` does)
+        const markerType = classType ?? (this.classMarker ? new Self(this.classMarker) : new Unknown(Unknown.nextMetavariable()));
+        const requirementEnv = this.classMarker
+            ? env.and(this.classMarker, new OpaqueValue(this.classMarker.description!, () => markerType))
+            : env;
+        for(const key of myKeys) {
+            requirements[key] = ctor[key]!.checkExprType(requirementEnv);
+        }
+        const s = new TCSignature(this.id, requirements, new TCSpecification(this, env, () => s));
+        return s;
+    }
+    evalExpr(env: Environment) {
+        return new Typeclass(this, env);
+    }
+}
+// just like regular classes have `Construct`, which creates an `Obj`...
+// typeclasses have `Implement`, which creates an `Implementation`
+// we really are just redoing the entire object toolchain huh
+// well at least it'll probably be easier this time
+class TCConsData extends Data {
+    constructor(public signature: Signature, public tcSignature: TCSignature) { super(); }
+    toString() { return "impl for " + this.signature.toString(); }
+}
+class TCConstructor extends Value {
+    constructor(public signature: Signature, public tcSignature: TCSignature) { super(new TCConsData(signature, tcSignature), () => this.tcSpec); }
+    get tcSpec() { return this.tcSignature.inst; } // a handy helper
+    assignableTo(other: Value) {
+        return structurallyAssignable(this, other);
+    }
+}
+class ImplementationData extends Data {
+    // an implementation of a typeclass
+    constructor(public typeclass: Typeclass, public cls: Class, public implementation: Record<symbol, Value>) { super(); }
+    toString() {
+        const myKeys = Reflect.ownKeys(this.implementation) as symbol[];
+        return `չ (${myKeys.map(x => `${x.description}<${this.implementation[x]!.toString()}>`).join(", ")})`;
+    }
+}
+class Implementation extends Value {
+    constructor(public typeclass: Typeclass, public cls: Class, public implementation: Record<symbol, Value>) {
+        super(new ImplementationData(typeclass, cls, implementation), () => {
+            const signature = cls.getType();
+            if(!(signature instanceof Signature)) throw new Error("Object's class does not have a valid signature");
+            const genericTCSignature = typeclass.getType();
+            if(!(genericTCSignature instanceof TCSignature)) throw new Error("Object's typeclass does not have a valid signature");
+            // specialize the signature, just like `Implement` does
+            return new TCConstructor(signature, genericTCSignature.inst.for(signature.inst));
+        });
+    }
+}
+class Implement extends Expression {
+    constructor(public typeclass: Expression, public cls: Expression, public implementation: Record<symbol, Expression>) { super(); }
+    toString() { return `չ`; }
+        checkExprType(env: Environment) {
+        // check all the relevant types...
+        const signature = this.cls.checkExprType(env), signatureX = this.typeclass.checkExprType(env);
+        if(signature instanceof Unknown) {
+            // TODO
+            throw new Error("not implemented");
+        }
+        if(!(signature instanceof Signature)) throw new Error(`${this.cls.toString()} doesn't have a class signature`);
+        if(signatureX instanceof Unknown) {
+            // TODO
+            throw new Error("also not implemented");
+        }
+        if(!(signatureX instanceof TCSignature)) throw new Error(`${this.typeclass.toString()} doesn't have a typeclass signature`);
+        // specialize the typeclass signature
+        // since we now know which `Specification` we're dealing with
+        const specialized = signatureX.inst.for(signature.inst);
+        if(!(specialized instanceof TCSignature)) {
+            throw new Error(`Could not specialize typeclass ${signatureX.id.description} for ${signature.id.description}`);
+        }
+        // ensure that the given implementation implements exactly what is called for
+        const fields = Reflect.ownKeys(this.implementation) as symbol[];
+        const required = Reflect.ownKeys(specialized.requirements) as symbol[];
+        for(const field of required) {
+            if(!(field in this.implementation)) throw new Error(`Missing implementation for ${field.description}`);
+        }
+        for(const field of fields) {
+            if(!(field in specialized.requirements)) throw new Error(`The typeclass doesn't require a property called ${field.description}`);
+        }
+        for(const field of required) {
+            const expected = specialized.requirements[field]!;
+            const actual = this.implementation[field]!.checkExprType(env);
+            if(!actual.coercesTo(expected)) {
+                throw new Error(`Wrong type for typeclass implementation of ${field.description} (expected ${expected.toString()} but got ${actual.toString()})`);
+            }
+        }
+        return new TCConstructor(signature, specialized);
+    }
+    evalExpr(env: Environment) {
+        // yeah, gimme that impl!
+        const cls = this.cls.evalExpr(env);
+        if(!(cls instanceof Class)) throw new Error(`${this.cls.toString()} is not a class`);
+        const typeclass = this.typeclass.evalExpr(env);
+        if(!(typeclass instanceof Typeclass)) throw new Error(`${this.typeclass.toString()} is not a typeclass`);
+        const fields = Reflect.ownKeys(this.implementation) as symbol[];
+        const impls: SymTable = {};
+        fields.forEach(field => { impls[field] = this.implementation[field]!.evalExpr(env); })
+        return new Implementation(typeclass, cls, impls);
+    }
+}
+// call a method from a typeclass
+class Invoke extends Expression {
+    constructor(public instance: Expression, public method: symbol) { super(); }
+    toString() { return `${this.instance.toString()}.${this.method.description}`; }
+    checkExprType(env: Environment) {
+        const instanceType = this.instance.checkExprType(env).prune();
+        if(!(instanceType instanceof TCConstructor)) throw new Error(`${this.instance.toString()} is not an implementation, it is: ${instanceType.toString()}`);
+        const methodType = instanceType.tcSignature.requirements[this.method];
+        if(!methodType) throw new Error(`${this.instance.toString()} does not have an implementation for ${this.method.description}`);
+        return methodType;
+    }
+    evalExpr(env: Environment) {
+        const instance = this.instance.evalExpr(env);
+        if(!(instance instanceof Implementation)) throw new Error(`${this.instance.toString()} is not an implementation record, it is: ${instance.toString()}`);
+        const method = instance.implementation[this.method];
+        if(!method) throw new Error(`${this.instance.toString()} does not have an implementation for ${this.method.description}`);
+        return method;
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////////////
 // this area will be used to run tests.
 // first, defining some variables...
@@ -876,84 +1127,74 @@ const letTest = new Let(
     Symbol.for("foo"), new OpaqueExpr("cat", new OpaqueType("animal")),
     new Identifier(Symbol.for("foo"))
 );
-letTest.debug();
+letTest.debug(); / ✦ cat : ✦ animal /
 // but what happens when something is defined to be itself?
 const myselfTest = new Let(Symbol.for("myself"), new Identifier(Symbol.for("myself")), new Identifier(Symbol.for("myself")));
-myselfTest.debug();
-// it turns out that kinda just works
-// weird...
+myselfTest.debug(); / ✦ myself : ? myself /
+// it turns out that it... kinda just works. weird...
 
 // let's test defining a function!
 const lambdaTest = new Lambda(Symbol.for("x"), new Identifier(Symbol.for("x")));
-lambdaTest.debug();
+lambdaTest.debug(); / λ : ? x -> ? x /
 const callingTest = new Call(lambdaTest, new OpaqueExpr("cat", new OpaqueType("animal")));
-callingTest.debug();
+callingTest.debug(); / ✦ cat : ✦ animal /
 const callingTest2 = new Let(
     Symbol.for("id"), lambdaTest,
     new Call(new Identifier(Symbol.for("id")), new OpaqueExpr("cat", new OpaqueType("animal")))
 );
-callingTest2.debug();
+callingTest2.debug(); / ✦ cat : ✦ animal /
 
 // some more complicated functions...
 // this one takes two arguments then returns the first
 const firstOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("x"))));
-firstOne.debug();
+firstOne.debug(); / λ : ? x -> ? y -> ? x /
 // while this one takes two arguments and returns the second
 const secondOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("y"))));
-secondOne.debug();
+secondOne.debug(); / λ : ? x -> ? y -> ? y /
 // let's see how they specialize when given an argument...
 const partialApplication1 = new Call(firstOne, new OpaqueExpr("cat", new OpaqueType("animal")));
-partialApplication1.debug();
+partialApplication1.debug(); / λ : ? y -> ✦ animal /
 const partialApplication2 = new Call(secondOne, new OpaqueExpr("cat", new OpaqueType("animal")));
-partialApplication2.debug();
+partialApplication2.debug(); / λ : ? y -> ? y /
 // ... and when they're fully applied...
 const fullApplication1 = new Call(partialApplication1, new OpaqueExpr("triangle", new OpaqueType("shape")));
-fullApplication1.debug();
+fullApplication1.debug(); / ✦ cat : ✦ animal /
 const fullApplication2 = new Call(partialApplication2, new OpaqueExpr("triangle", new OpaqueType("shape")));
-fullApplication2.debug();
+fullApplication2.debug(); / ✦ triangle : ✦ shape /
 // everything works as desired!
-// let's test some higher-order functions, too
-const callMe = new Lambda(
-    Symbol.for("f"), new Lambda(Symbol.for("x"), new Call(
-        new Identifier(Symbol.for("f")), new Identifier(Symbol.for("x"))
-    ))
-);
-callMe.debug();
-// it does some cool inference, and it works!
 // but this one doesn't:
-/*const callMeOnMe = new Lambda(
+const callMeOnMe = new Lambda(
     Symbol.for("f"), new Call(new Identifier(Symbol.for("f")), new Identifier(Symbol.for("f")))
-);*/
+);
+callMeOnMe/*.debug()*/; / Binding ? f to itself in ι f will cause an infinite loop /
 
 // what happens when you call a function recursively?
-// it throws "I'm going to loop myself! is already bound"
-// and if you bypass that check then it throws a stack overflow
-/*const onMe = new Let(
+const onMe = new Let(
     Symbol.for("I'm going to loop myself!"), new Lambda(
         Symbol.for("x"), new Call(new Identifier(Symbol.for("I'm going to loop myself!")), new Identifier(Symbol.for("x")))
     ),
     new Identifier(Symbol.for("I'm going to loop myself!"))
 );
-const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
+onMe/*.debug()*/; / Maximum call stack size exceeded /
 
 // try making some booleans
 const bool = new Factory(Symbol.for("Bool"), ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
-bool.debug();
+bool.debug(); / Λ : Γ Bool (true, false) /
 const _true = new Construct(bool, Symbol.for("true"), []);
-_true.debug(); / Θ : Ξ true : Λ Bool /
+_true.debug(); / Θ : Ξ true : Δ Bool /
 const _false = new Construct(bool, Symbol.for("false"), []);
-_false.debug(); / Θ : Ξ false : Λ Bool /
+_false.debug(); / Θ : Ξ false : Δ Bool /
 
 // and what about a class to hold a bool?
 const boolHolder = new Factory(Symbol.for("BoolHolder"), ({[Symbol.for("mk")]: [bool]}));
-boolHolder.debug(); / Λ BoolHolder /
+boolHolder.debug(); / Λ : Γ BoolHolder (mk<Γ Bool (true, false)>) /
 const falseHeld = new Construct(boolHolder, Symbol.for("mk"), [_false]);
-falseHeld.debug(); / Θ <Θ : Ξ false : Λ Bool> : Ξ mk : Λ BoolHolder /
+falseHeld.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ mk : Δ BoolHolder /
 // let's make a function that encloses bools
 const hold = new Lambda(Symbol.for("b"), new Construct(
     boolHolder, Symbol.for("mk"), [new Identifier(Symbol.for("b"))]
 ));
-hold.debug(); / λ : *Δ Bool -> Δ BoolHolder /
+hold.debug(); / λ : *Δ Bool -> Ξ mk : Δ BoolHolder /
 
 // classes are first-class objects now! check this one out:
 const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
@@ -963,7 +1204,7 @@ const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
 ));
 // this works, and automagically infers the needed type (the number here is just an arbitrary ID)
 callMkTrueOnIt.debug(); / λ : *Γ † 4 (mk<Ξ true : Δ Bool>) -> Ξ mk : Δ † 4 /
-new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Λ Bool> : Ξ mk : Λ BoolHolder /
+new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ mk : Δ BoolHolder /
 
 // how 'bout another type? here's a few `Maybe`s for ya, straight out of Haskell
 // this is a lambda that returns a factory... a factory factory if you will
@@ -976,7 +1217,7 @@ const maybe = new Lambda(Symbol.for("x"), new Factory(
 ));
 maybe.debug(); / λ : ? x -> Γ Maybe (nothing, just<? x>) /
 const callMeMaybe = new Construct(new Call(maybe, bool), Symbol.for("just"), [_true]);
-callMeMaybe.debug(); / Θ <Θ : Ξ true : Λ Bool> : Ξ just : Λ Maybe /
+callMeMaybe.debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ just : Δ Maybe /
 // it works! but it's kind of annoying to pass a parameter like that...
 // what if I'm lazy and don't want to add another `Call` every time I want to make a `Maybe`?
 // future rivu update: this test looks a little out of place now because the way I previously created it
@@ -985,11 +1226,11 @@ const anotherMaybe = new GenericClass(Symbol.for("anotherMaybe"), [Symbol.for("T
     [Symbol.for("nothing")]: [],
     [Symbol.for("just")]: [new Identifier(Symbol.for("T"))]
 }));
-anotherMaybe.debug(); / Λ AnotherMaybe /
+anotherMaybe.debug(); / Λ : Γ AnotherMaybe (nothing, just<? T>) /
 const callMeAgain = new Construct(anotherMaybe, Symbol.for("just"), [_false]);
-callMeAgain.debug(); / Θ <Θ : Ξ false : Λ Bool> : Ξ just : Λ AnotherMaybe /; // tada! `anotherMaybe` infers the type!
+callMeAgain.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ just : Δ AnotherMaybe /; // tada! `anotherMaybe` infers the type!
 const callOneMoTime = new Construct(anotherMaybe, Symbol.for("just"), [lambdaTest]);
-callOneMoTime.debug(); / Θ <λ : ? x -> ? x> : Ξ just : Λ AnotherMaybe /; // it automatically works!
+callOneMoTime.debug(); / Θ <λ : ? x -> ? x> : Ξ just : Δ AnotherMaybe /; // it automatically works!
 
 // just for fun, what about a loopy type?
 const nat = new Let(Symbol.for("nat"), new Factory(
@@ -998,13 +1239,13 @@ const nat = new Let(Symbol.for("nat"), new Factory(
         [Symbol.for("succ")]: [new Identifier(Symbol.for("nat"))]
     })
 ), new Identifier(Symbol.for("nat")));
-nat.debug();
+nat.debug(); / Λ : Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) /
 const _0 = new Construct(nat, Symbol.for("zero"), []);
-_0.debug();
+_0.debug(); / Θ : Ξ zero : Δ Nat /
 const _1 = new Construct(nat, Symbol.for("succ"), [_0]);
-_1.debug();
+_1.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
 const _2 = new Construct(nat, Symbol.for("succ"), [_1]);
-_2.debug();
+_2.debug(); / Θ <Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat> : Ξ succ : Δ Nat /
 
 // let's try getting some fields!
 const basicClass = new Construct(boolHolder, Symbol.for("mk"), [_true]);
@@ -1056,7 +1297,7 @@ const list = new GenericClass(Symbol.for("list"), [Symbol.for("T")], ({
     [Symbol.for("nil")]: [],
     [Symbol.for("cons")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("list"))]
 }));
-list.debug(); / Λ List /
+list.debug(); / Λ : Γ List (nil, cons<? T, *Γ List (nil, cons<…>)>) /
 const someBools = new Construct(list, Symbol.for("cons"), [
     _false, new Construct(list, Symbol.for("cons"), [
         _true, new Construct(list, Symbol.for("nil"), [])
@@ -1075,11 +1316,43 @@ aFewNats.debug(); / extremely long because there are no special formatting rules
 const tuu = new GenericClass(Symbol.for("tuu"), [Symbol.for("T"), Symbol.for("U")], ({
     [Symbol.for("mk")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("U")), new Identifier(Symbol.for("U"))],
 }));
-tuu.debug(); / Λ Tuu /
+tuu.debug(); / Λ : Γ Tuu (mk<? T, ? U, ? U>) /
 const tuu1 = new Construct(tuu, Symbol.for("mk"), [_1, _true, _false]);
 tuu1.debug(); / ... /
 const tuu2 = new Construct(tuu, Symbol.for("mk"), [_0, _2, _1]);
 tuu2.debug(); / ... /
-/*const badTuu = new Construct(tuu, Symbol.for("mk"), [_1, _1, _true]);*/ // this wouldn't compile
+const badTuu = new Construct(tuu, Symbol.for("mk"), [_1, _1, _true]);
+badTuu/*.debug()*/; / Wrong type for field #2 of Tuu.mk: expected Δ Nat but got Ξ true : Δ Bool /
 
-// pretty stoked about this ngl
+// ok, typeclass time!
+const coolness = new TypeclassFactory(Symbol.for("Coolness"), undefined, {[Symbol.for("cool")]: bool});
+coolness.debug(); / Ը : Ր Coolness (cool<Γ Bool (true, false)>) /
+const boolIsCool = new Implement(coolness, bool, {[Symbol.for("cool")]: _true});
+boolIsCool.debug(); / չ (cool<Θ : Ξ true : Δ Bool>) : impl for Γ Bool (true, false) : Թ Coolness /
+const natIsUncool = new Implement(coolness, nat, {[Symbol.for("cool")]: _false});
+natIsUncool.debug(); / չ (cool<Θ : Ξ false : Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Coolness /
+
+// let's also do a more complicated one
+const eq = new TypeclassFactory(Symbol.for("Eq"), Symbol.for("me"), {
+    [Symbol.for("equals")]: new FuncTypeLiteral(new Identifier(Symbol.for("me")),
+        new FuncTypeLiteral(new Identifier(Symbol.for("me")), bool)
+    )
+});
+eq.debug(); / Ը : Ր Eq (equals<$ -> $ -> Δ Bool>) /
+// default implementations don't exist yet so you have to do this manually
+const boolEquals = new Implement(eq, bool, {
+    [Symbol.for("equals")]: new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
+        new Pattern(new Identifier(Symbol.for("x")), undefined, {
+            [Symbol.for("true")]: new Identifier(Symbol.for("y")),
+            [Symbol.for("false")]: new Pattern(new Identifier(Symbol.for("y")), undefined, {
+                [Symbol.for("true")]: _false,
+                [Symbol.for("false")]: _true,
+            })
+        })
+    ))
+});
+boolEquals.debug(); / չ (equals<λ : *β (true<?>, false<?>) -> *β (true<?>, false<?>) -> *β (true<?>, false<?>)>) : impl for Γ Bool (true, false) : Թ Eq /
+new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _true), _false).debug(); / Θ : Ξ false : Δ Bool /
+new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _true), _true).debug(); / Θ : Ξ true : Δ Bool /
+new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _false), _false).debug(); / Θ : Ξ true : Δ Bool /
+new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _false), _true).debug(); / Θ : Ξ false : Δ Bool /
