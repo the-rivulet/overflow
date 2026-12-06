@@ -39,15 +39,15 @@ abstract class Value {
     }
     tryNormalize() {
         const resolved = this.prune();
-        return resolved instanceof Signature ? resolved.inst : this;
+        return resolved instanceof Signature ? resolved.inst : resolved;
     }
     tryGeneralize() {
         const resolved = this.prune();
-        return resolved instanceof Constructor ? resolved.spec : this;
+        return resolved instanceof Constructor ? resolved.spec : resolved;
     }
-    trySignature() {
+    trySignature(): Value {
         const resolved = this.prune();
-        return resolved instanceof Constructor ? resolved.signature : this;
+        return resolved instanceof Constructor ? resolved.signature : resolved;
     }
 }
 // this one is pretty special. it represents something that I don't know yet
@@ -493,6 +493,91 @@ class Construct extends Expression {
     }
 }
 
+// we'll actually need one more class first to help with the stuff below
+class FieldData extends Data {
+    constructor(public name: symbol, public fields: Value[] | undefined) { super(); }
+    toString(verbose: boolean) {
+        const x = this.fields;
+        if(verbose) {
+            // make the inner items non-verbose
+            return `η ${`${this.name.description}${x != undefined ? (x.length ? `<${x!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`})`;
+        } else {
+            return `η ${this.name.description}`;
+        }
+    }
+}
+class Fields extends Value {
+    constructor(public name: symbol, public fields: Value[] | undefined, public keepMeUpdated: (fields: Value[]) => void) { super(new FieldData(name, fields)); }
+    decideCount(fieldCount: number) {
+        if(this.fields != undefined) throw new Error(`But I already did that!`);
+        const newFields = [];
+        for(let i = 0; i < fieldCount; i++) newFields.push(new Unknown(Unknown.nextMetavariable()));
+        this.fields = newFields;
+        // keep everything synchronized
+        (this.data as FieldData).fields = newFields;
+        this.keepMeUpdated(newFields);
+    }
+}
+type SomeConstructors = Record<symbol, (Value[] | undefined)>;
+class BlueprintData extends Data {
+    constructor(public constructors: SomeConstructors) { super(); }
+    toString(verbose: boolean) {
+        const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
+        if(verbose) {
+            // make the inner items non-verbose
+            return `β (${myKeys.map(x => `${x.description}${this.constructors[x] != undefined ? (this.constructors[x].length ? `<${this.constructors[x]!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`).join(", ")})`;
+        } else {
+            return `β (${myKeys.map(x => x.description).join(", ")})`;
+        }
+    }
+}
+class Blueprint extends Value {
+    constructor(public constructors: SomeConstructors) { super(new BlueprintData(constructors)); }
+    pickConstructor(cons: symbol) {
+        if(!(cons in this.constructors)) throw new Error(`This blueprint doesn't have a constructor named ${cons.description}`);
+        return new Fields(cons, this.constructors[cons], (fields) => { this.constructors[cons] = fields; });
+    }
+    fieldFits(actual: Value, required: Value): boolean {
+        const a = actual.tryNormalize(), r = required.tryNormalize();
+        if(a == r) return true;
+        if(a instanceof Unknown) return a.unifiesWith(r);
+        if(r instanceof Unknown) return r.unifiesWith(a.tryGeneralize());
+        // if no `Unknown`s are encountered, just proceed normally
+        return a.assignableTo(r);
+    }
+    assignableFrom(other: Value) {
+        const signature = other.trySignature();
+        if(!(signature instanceof Signature)) return false;
+        const requiredKeys = Reflect.ownKeys(this.constructors) as symbol[];
+        return requiredKeys.every(key => {
+            // must have all constructors
+            const available = new Set(Reflect.ownKeys(signature.constructors));
+            if(!available.has(key)) return false;
+            const required = this.constructors[key];
+            // if we don't know what fields there are, then we'll just assume everything works...
+            if(required == undefined) return true;
+            // ... but otherwise, make sure it checks out
+            const actual = signature.constructors[key]!;
+            if(required.length != actual.length) return false;
+            return required.every((field, i) => this.fieldFits(actual[i]!, field));
+        });
+    }
+    assignableTo(other: Value) {
+        // basically the reverse process of `assignableFrom`
+        if(!(other instanceof Signature || other instanceof Blueprint)) { return false; }
+        const requiredKeys = Reflect.ownKeys(other.constructors) as symbol[];
+        return requiredKeys.every(key => {
+            const available = new Set(Reflect.ownKeys(this.constructors));
+            if(!available.has(key)) return false;
+            const actual = this.constructors[key], required = other.constructors[key];
+            if(required == undefined) return true;
+            if(actual == undefined) return false;
+            if(actual.length != required.length) return false;
+            return actual.every((field, i) => this.fieldFits(field, required[i]!));
+        });
+    }
+}
+
 // these fields are cool and all, but right now they're kinda pointless
 // let's add a way to access them!
 // it will expect a particular `Constructor`, because otherwise how do you dereference stuff
@@ -501,7 +586,22 @@ class Destructure extends Expression {
     toString() { return "χ " + this.obj.toString(); }
     checkExprType(env: Environment) {
         // check the type of the object being `Destructure`d
-        const obj = this.obj.checkExprType(env);
+        const obj = this.obj.checkExprType(env).prune();
+        if(obj instanceof Fields) {
+            // yay!! fields!! time for some super cool type inference!!
+            obj.decideCount(this.names.length);
+            // we'll do basically the same thing as the normal case...
+            const table: SymTable = {};
+            const seen = new Set<symbol>(); // stop people from sneakily putting the same symbol twice
+            this.names.forEach((name, i) => {
+                if(seen.has(name)) throw new Error(`Duplicate field binding: ${name.description}`);
+                seen.add(name);
+                // ... except this part will be substantially less helpful
+                table[name] = new OpaqueValue(name.toString(), () => obj.fields![i]!);
+            });
+            const innerEnv = new Environment(env, table);
+            return this.then.checkExprType(innerEnv);
+        }
         if(!(obj instanceof Constructor)) {
             throw new Error(`${this.obj.toString()} does not have fields, it is: ${obj.toString()}`);
         }
@@ -540,49 +640,14 @@ class Destructure extends Expression {
 // great! but this isn't very useful when we don't already know the object's type
 // it would be better if there was some way to run a different thing depending on which constructor was used
 // in fact, pattern matching is pretty essential, so let's try to implement it!
-// we'll actually need one more class first to help infer the input type
-type SomeConstructors = Record<symbol, (Value[] | undefined)>;
-class BlueprintData extends Data {
-    constructor(public constructors: SomeConstructors) { super(); }
-    toString(verbose: boolean) {
-        const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
-        if(verbose) {
-            // make the inner items non-verbose
-            return `β (${myKeys.map(x => `${x.description}${this.constructors[x] ? (this.constructors[x].length ? `<${this.constructors[x]!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`).join(", ")})`;
-        } else {
-            return `β (${myKeys.map(x => x.description).join(", ")})`;
-        }
-    }
-}
-class Blueprint extends Value {
-    constructor(public constructors: SomeConstructors) { super(new BlueprintData(constructors)); }
-    assignableTo(other: Value) {
-        if(!(other instanceof Signature || other instanceof Blueprint)) return false;
-        const my = Reflect.ownKeys(this.constructors) as symbol[], theirs = Reflect.ownKeys(other.constructors) as symbol[];
-        // I need to have every key they have, and it needs to be the same
-        return theirs.every(
-            key => my.includes(key)
-                && this.constructors[key]!.length == other.constructors[key]!.length
-                && this.constructors[key]!.every((x, i) => {
-                    return x.tryNormalize().assignableTo(other.constructors[key]![i]!);
-                })
-        );
-    }
-    assignableFrom(other: Value) {
-        // any object can be assigned to a `Blueprint` if its constructors are appropriate
-        const generalized = other.trySignature();
-        if(!(generalized instanceof Signature)) return false;
-        const theirs = Reflect.ownKeys(this.constructors) as symbol[], my = Reflect.ownKeys(generalized.constructors) as symbol[];
-        return theirs.every(
-            key => my.includes(key)
-                && this.constructors[key]
-                ? (this.constructors[key]!.length == generalized.constructors[key]!.length
-                    && this.constructors[key]!.every((x, i) => {
-                        return x.tryNormalize().assignableTo(generalized.constructors[key]![i]!);
-                    }))
-                : true
-        );
-    }
+const matchSymbol = Symbol("$");
+class MatchedObject extends Expression {
+    // this is a special identifier that gets used inside of `Pattern` to denote the matched expression
+    // this is sometimes necessary because the match-expression could be longer than a single identifier
+    // also it just saves space
+    toString() { return "$"; }
+    checkExprType(env: Environment) { return env.get(matchSymbol).getType(); }
+    evalExpr(env: Environment) { return env.get(matchSymbol); }
 }
 class Pattern extends Expression {
     constructor(public object: Expression, public cases: Record<symbol, Expression>) { super(); }
@@ -594,17 +659,19 @@ class Pattern extends Expression {
         // determine which constructors are valid, required, and selected.
         let validConstructors: Set<symbol> | undefined;
         let requiredConstructors: symbol[] | undefined;
-        let selectedConstructor: symbol | undefined;
+        // plus some other stuff.
+        let blueprint: Blueprint | undefined;
         if(type instanceof Unknown) {
             // attempt to bind `type` to an appropriate `Blueprint`
             // the inner fields will be temporarily replaced by nothings
             const fields: SomeConstructors = {};
             for(const c of myCases) fields[c] = undefined;
-            type.bind(new Blueprint(fields));
+            const bp = new Blueprint(fields);
+            blueprint = bp;
+            type.bind(bp);
         } else if(type instanceof Constructor) {
             validConstructors = new Set(Reflect.ownKeys(type.signature.constructors) as symbol[]);
             requiredConstructors = [type.cons];
-            selectedConstructor = type.cons;
         } else if(type instanceof Specification) {
             validConstructors = new Set(Reflect.ownKeys(type.factory.constructors()) as symbol[]);
             requiredConstructors = [...validConstructors];
@@ -626,23 +693,38 @@ class Pattern extends Expression {
                 throw new Error(`Non-exhaustive match: missing ${cons.description}`);
             }
         }
-        // if we already inferred which constructor is selected, then
-        // there's not really any point in actually checking the match
-        // we know what it's going to be
-        if(selectedConstructor) {
-            return this.cases[selectedConstructor]!.checkExprType(env);
-        }
         // else, type-check all branches
-        const results = myCases.map(arm => this.cases[arm]!.checkExprType(env));
+        const results = myCases.map(arm => {
+            // for each branch, we know what the type of the match expression is whatever the case is
+            // how we deal with that depends on what the expression is to begin with
+            // for a `Specification`, we want to create a `Constructor` of the appropriate type
+            const narrowedType = type instanceof Specification ? new Constructor(type.factory.checkExprType(env), arm)
+                : type instanceof Constructor ? new Constructor(type.signature, arm)
+                : blueprint ? blueprint.pickConstructor(arm)
+                : type;
+            const newEnv = env.and(matchSymbol, new OpaqueValue("$", () => narrowedType));
+            return this.cases[arm]!.checkExprType(newEnv);
+        });
         // generalize the result types as necessary
         let resultType = results[0]!;
         results.slice(1).forEach((bodyType, i) => {
-            if(!bodyType.coercesTo(resultType)) {
+            // this is going to be pretty similar to `Constructor.checkExprType`
+            const actual = bodyType.prune(), expected = resultType.prune();
+            if(actual instanceof Unknown) {
+                if(expected instanceof Unknown) {
+                    if(actual != expected) actual.bind(expected);
+                    return; // yay!
+                }
+                const common = expected.tryGeneralize();
+                if(actual != common) actual.bind(common);
+                resultType = common;
+                return;
+            } else if(!bodyType.coercesTo(resultType)) {
                 const generalized = resultType.tryGeneralize();
                 if(bodyType.coercesTo(generalized)) {
                     resultType = generalized;
                 } else {
-                    throw new Error(`First arm's type is ${resultType.toString()}, but type of arm #${i} is ${bodyType.toString()}`);
+                    throw new Error(`Arm #${i}'s type (${bodyType.toString()}) is not assignable to arm #0's type (${resultType.toString()})`);
                 }
             }
         });
@@ -654,8 +736,8 @@ class Pattern extends Expression {
         if(!(object instanceof Obj)) throw new Error(`${this.object.toString()} is not an object, it is: ${object.toString()}`);
         const arm = this.cases[object.cons];
         if(!arm) throw new Error(`The constructor ${object.cons.description} didn't match any arm`);
-        // evaluate the appropriate arm
-        return arm.evalExpr(env);
+        // evaluate the appropriate arm, and add `matchSymbol` so the arm can see it
+        return arm.evalExpr(env.and(matchSymbol, object));
     }
 }
 
@@ -822,3 +904,14 @@ const not = new Lambda(Symbol.for("b"), new Pattern(new Identifier(Symbol.for("b
 not.debug(); / λ : *β (true<?>, false<?>) -> Δ Bool /
 const flipIt = new Call(not, _true);
 flipIt.debug(); / Θ : Ξ zero : Δ Bool /
+
+// what happens if I try to dereference a pattern?
+const numberOrZero = new Lambda(Symbol.for("n"), new Pattern(new Identifier(Symbol.for("n")), {
+    [Symbol.for("nothing")]: _0,
+    [Symbol.for("just")]: new Destructure(new MatchedObject(), [Symbol.for("x")], new Identifier(Symbol.for("x")))
+}));
+numberOrZero.debug();
+const nothin = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("nothing"), []));
+nothin.debug();
+const justOne = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("just"), [_1]));
+justOne.debug();
