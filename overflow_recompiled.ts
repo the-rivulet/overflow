@@ -124,7 +124,7 @@ abstract class Expression {
             this.checkExprType(env).toString(); // check its type
             console.log(this.evalExpr(env).toString());
         } catch(e) {
-            if(e instanceof Error) console.warn(e.stack);
+            if(e instanceof Error) console.warn(e.message);
             else throw e;
         }
     }
@@ -361,7 +361,7 @@ class SignatureData extends Data {
             // make the inner items non-verbose
             return `Γ ${this.id.description!} (${myKeys.map(x => `${x.description}${this.constructors[x]?.length ? `<${this.constructors[x]!.map(y => y.toString(false)).join(", ")}>` : ""}`).join(", ")})`;
         } else {
-            return `Γ ${this.id.description!} (${myKeys.map(x => x.description).join(", ")})`;
+            return `Γ ${this.id.description!} (${myKeys.map(x => `${x.description}${this.constructors[x]?.length ? `<…>` : ""}`).join(", ")})`;
         }
     }
 }
@@ -385,7 +385,7 @@ class Class extends Value {
     // this caches its type for the same reason as `Func`
     private cache?: Value;
     constructor(public factory: Factory, public context: Environment) {
-        super(new ClassData(factory.id, factory.constructors(), context), () => {
+        super(new ClassData(factory.id, factory.constructors, context), () => {
             if(!this.cache) this.cache = factory.checkExprType(context);
             return this.cache;
         });
@@ -407,12 +407,12 @@ class Specification extends Value {
 }
 
 class Factory extends Expression {
-    constructor(public id: symbol, public constructors: () => Record<symbol, Expression[]>) { super(); }
+    constructor(public id: symbol, public constructors: Record<symbol, Expression[]>) { super(); }
     toString() { return "Ψ " + this.id.description; }
     checkExprType(env: Environment) {
         // as discussed above, a `Factory`'s type is its `Signature`
         // but how to get a `Signature`, you ask? well we need to turn those `Expression`s into `Value`s
-        const ctor = this.constructors();
+        const ctor = this.constructors;
         const myKeys = Reflect.ownKeys(ctor) as symbol[];
         const constructors: Record<symbol, Value[]> = {};
         for(const key of myKeys) {
@@ -440,7 +440,7 @@ class Constructor extends Value {
         return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
     fields() {
-        return this.spec.factory.constructors()[this.cons]!;
+        return this.spec.factory.constructors[this.cons]!;
     }
 }
 
@@ -480,7 +480,7 @@ class Construct extends Expression {
             // in this case, it's similar... we know that `this.cls` is a `Factory`
             // we don't know how many constructors it has, but let's just assume it only has the one
             // create a dummy factory
-            const myFactory = new Factory(Unknown.nextMetavariable(), () => ({[this.cons]: this.fields}));
+            const myFactory = new Factory(Unknown.nextMetavariable(),{[this.cons]: this.fields});
             const check = myFactory.checkExprType(env);
             // do a bit of generalization before binding to stop the factory from being overly specific
             check.constructors = {[this.cons]: this.fields.map(field => field.checkExprType(env).tryNormalize().tryGeneralize())};
@@ -627,16 +627,18 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
     // can match up with each other
     if(source instanceof Constructor) {
         if(target instanceof Constructor) {
-            return source.cons == target.cons && source.spec.factory == target.spec.factory;
+            return source.cons === target.cons && structurallyAssignable(source.signature, target.signature, seen);
         } else if(target instanceof Specification) {
-            return source.spec.factory == target.factory;
+            return structurallyAssignable(source.signature, target.getSignature(), seen);
         } else if(target instanceof Blueprint || target instanceof Signature) {
             return compareConstructorMaps(source.signature, source.signature.constructors, target, target.constructors, seen);
         }
         return false;
     } else if(source instanceof Specification) {
         if(target instanceof Specification) {
-            return source.factory == target.factory;
+            return structurallyAssignable(
+                source.getSignature(), target.getSignature(), seen
+            );
         } else if(target instanceof Blueprint || target instanceof Signature) {
             const signature = source.getSignature();
             return compareConstructorMaps(signature, signature.constructors, target, target.constructors, seen);
@@ -644,7 +646,7 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
         return false;
     } else if(source instanceof Signature) {
         if(target instanceof Specification) {
-            return source.inst.factory == target.factory;
+            return structurallyAssignable(source, target.getSignature(), seen);
         } else if(target instanceof Blueprint || target instanceof Signature) {
             return compareConstructorMaps(source, source.constructors, target, target.constructors, seen);
         }
@@ -745,7 +747,7 @@ class Pattern extends Expression {
             validConstructors = new Set(Reflect.ownKeys(type.signature.constructors) as symbol[]);
             requiredConstructors = [type.cons];
         } else if(type instanceof Specification) {
-            validConstructors = new Set(Reflect.ownKeys(type.factory.constructors()) as symbol[]);
+            validConstructors = new Set(Reflect.ownKeys(type.factory.constructors) as symbol[]);
             requiredConstructors = [...validConstructors];
         } else {
             throw new Error(`${this.object.toString()} is not pattern-matchable, it is: ${type.toString()}`);
@@ -821,6 +823,52 @@ class Pattern extends Expression {
     }
 }
 
+// going to add a convenient helper for constructing generic types
+// the long way to do it would be like this:
+/*const list = new Lambda(Symbol.for("T"), new Let(Symbol.for("list"), new Factory(
+    Symbol.for("List"), () => ({
+        [Symbol.for("nil")]: [],
+        [Symbol.for("cons")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("list"))]
+    })
+), new Identifier(Symbol.for("list"))));
+const makeMeANewList = () => new Call(list, new Literal(new Unknown(Symbol.for("T"))));
+const someBools = new Construct(makeMeANewList(), Symbol.for("cons"), [
+    _false, new Construct(makeMeANewList(), Symbol.for("cons"), [
+        _true, new Construct(makeMeANewList(), Symbol.for("nil"), [])
+    ])
+]);*/
+// but I think that can be automated a bit
+class GenericClass extends Expression {
+    lambda: Lambda;
+    constructor(public className: symbol, public genericNames: symbol[], public constructors: Record<symbol, Expression[]>) {
+        super();
+        // slurp up the generics one by one...
+        let counter = 1, lambda = new Lambda(genericNames.at(-1)!, new Let(className, new Factory(Symbol(this.uppercaseName), constructors), new Identifier(className)));
+        while(counter < genericNames.length) {
+            counter++;
+            lambda = new Lambda(genericNames.at(-counter)!, lambda);
+        }
+        this.lambda = lambda;
+    }
+    private get uppercaseName() { return this.className.description![0]!.toUpperCase() + this.className.description!.slice(1); }
+    toString() { return `Ω ${this.uppercaseName}<${this.genericNames.map(x => x.description).join(", ")}>`; }
+    makeMeANewOne() {
+        // ...then resolve them in the opposite order
+        let counter = 1, result = new Call(this.lambda, new Literal(new Unknown(this.genericNames[0]!)));
+        while(counter < this.genericNames.length) {
+            result = new Call(result, new Literal(new Unknown(this.genericNames[counter]!)))
+            counter++;
+        }
+        return result;
+    }
+    checkExprType(env: Environment) {
+        return this.makeMeANewOne().checkExprType(env);
+    }
+    evalExpr(env: Environment) {
+        return this.makeMeANewOne().evalExpr(env);
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////////////
 // this area will be used to run tests.
 // first, defining some variables...
@@ -889,7 +937,7 @@ callMe.debug();
 const callOnMe = new Call(onMe, new OpaqueExpr("cat", new OpaqueType("animal")));*/
 
 // try making some booleans
-const bool = new Factory(Symbol.for("Bool"), () => ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
+const bool = new Factory(Symbol.for("Bool"), ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
 bool.debug();
 const _true = new Construct(bool, Symbol.for("true"), []);
 _true.debug(); / Θ : Ξ true : Λ Bool /
@@ -897,7 +945,7 @@ const _false = new Construct(bool, Symbol.for("false"), []);
 _false.debug(); / Θ : Ξ false : Λ Bool /
 
 // and what about a class to hold a bool?
-const boolHolder = new Factory(Symbol.for("BoolHolder"), () => ({[Symbol.for("mk")]: [bool]}));
+const boolHolder = new Factory(Symbol.for("BoolHolder"), ({[Symbol.for("mk")]: [bool]}));
 boolHolder.debug(); / Λ BoolHolder /
 const falseHeld = new Construct(boolHolder, Symbol.for("mk"), [_false]);
 falseHeld.debug(); / Θ <Θ : Ξ false : Λ Bool> : Ξ mk : Λ BoolHolder /
@@ -921,7 +969,7 @@ new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Λ Bool> : Ξ
 // this is a lambda that returns a factory... a factory factory if you will
 const maybe = new Lambda(Symbol.for("x"), new Factory(
     Symbol.for("Maybe"),
-    () => ({
+    ({
         [Symbol.for("nothing")]: [],
         [Symbol.for("just")]: [new Identifier(Symbol.for("x"))]
     })
@@ -931,35 +979,21 @@ const callMeMaybe = new Construct(new Call(maybe, bool), Symbol.for("just"), [_t
 callMeMaybe.debug(); / Θ <Θ : Ξ true : Λ Bool> : Ξ just : Λ Maybe /
 // it works! but it's kind of annoying to pass a parameter like that...
 // what if I'm lazy and don't want to add another `Call` every time I want to make a `Maybe`?
-const anotherMaybe = new Factory(
-    Symbol.for("AnotherMaybe"),
-    () => ({
-        [Symbol.for("nothing")]: [],
-        [Symbol.for("just")]: [new Literal(new Unknown(Symbol.for("x")))]
-    })
-);
+// future rivu update: this test looks a little out of place now because the way I previously created it
+// has now been superseded by a new syntax
+const anotherMaybe = new GenericClass(Symbol.for("anotherMaybe"), [Symbol.for("T")], ({
+    [Symbol.for("nothing")]: [],
+    [Symbol.for("just")]: [new Identifier(Symbol.for("T"))]
+}));
 anotherMaybe.debug(); / Λ AnotherMaybe /
 const callMeAgain = new Construct(anotherMaybe, Symbol.for("just"), [_false]);
 callMeAgain.debug(); / Θ <Θ : Ξ false : Λ Bool> : Ξ just : Λ AnotherMaybe /; // tada! `anotherMaybe` infers the type!
 const callOneMoTime = new Construct(anotherMaybe, Symbol.for("just"), [lambdaTest]);
 callOneMoTime.debug(); / Θ <λ : ? x -> ? x> : Ξ just : Λ AnotherMaybe /; // it automatically works!
-// I could even have two parameters that are forced to be the same type
-// once one of them resolves the `Unknown`, the other is forced to comply
-const pear = new Factory(
-    Symbol.for("Pear"), () => {
-        const whatKindOfPear = new Unknown(Symbol.for("pear"));
-        // the exact same variable is used to force the two fields to share one `Unknown`
-        return {[Symbol.for("mk")]: [new Literal(whatKindOfPear), new Literal(whatKindOfPear)]};
-    }
-);
-const booleanPear = new Construct(pear, Symbol.for("mk"), [_false, _true]);
-booleanPear.debug(); / Θ <Θ : Ξ false : Λ Bool, Θ : Ξ true : Λ Bool> : Ξ mk : Λ Pear /;
-const identityFunctionPair = new Construct(pear, Symbol.for("mk"), [lambdaTest, new Lambda(Symbol.for("q"), new Identifier(Symbol.for("q")))]);
-identityFunctionPair.debug(); / Θ <λ : ? x -> ? x, λ : ? q -> ? q> : Ξ mk : Λ Pear /; // unification succeeds!
 
 // just for fun, what about a loopy type?
 const nat = new Let(Symbol.for("nat"), new Factory(
-    Symbol.for("Nat"), () => ({
+    Symbol.for("Nat"), ({
         [Symbol.for("zero")]: [],
         [Symbol.for("succ")]: [new Identifier(Symbol.for("nat"))]
     })
@@ -1016,3 +1050,36 @@ const is1Even = new Call(isItEven, _1);
 is1Even.debug(); / Θ : Ξ false : Δ Bool /
 const is2Even = new Call(isItEven, _2);
 is2Even.debug(); / Θ : Ξ true : Δ Bool /
+
+// sooooooo much inference...
+const list = new GenericClass(Symbol.for("list"), [Symbol.for("T")], ({
+    [Symbol.for("nil")]: [],
+    [Symbol.for("cons")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("list"))]
+}));
+list.debug(); / Λ List /
+const someBools = new Construct(list, Symbol.for("cons"), [
+    _false, new Construct(list, Symbol.for("cons"), [
+        _true, new Construct(list, Symbol.for("nil"), [])
+    ])
+]);
+someBools.debug(); / Θ <Θ : Ξ false : Δ Bool, Θ <Θ : Ξ true : Δ Bool, Θ : Ξ nil : Δ List> : Ξ cons : Δ List> : Ξ cons : Δ List /
+const aFewNats = new Construct(list, Symbol.for("cons"), [
+    _2, new Construct(list, Symbol.for("cons"), [
+        _1, new Construct(list, Symbol.for("nil"), [])
+    ])
+]);
+aFewNats.debug(); / extremely long because there are no special formatting rules for these types /
+
+// MULTIPLE generics?
+// yes this is an extremely contrived class but whatever
+const tuu = new GenericClass(Symbol.for("tuu"), [Symbol.for("T"), Symbol.for("U")], ({
+    [Symbol.for("mk")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("U")), new Identifier(Symbol.for("U"))],
+}));
+tuu.debug(); / Λ Tuu /
+const tuu1 = new Construct(tuu, Symbol.for("mk"), [_1, _true, _false]);
+tuu1.debug(); / ... /
+const tuu2 = new Construct(tuu, Symbol.for("mk"), [_0, _2, _1]);
+tuu2.debug(); / ... /
+/*const badTuu = new Construct(tuu, Symbol.for("mk"), [_1, _1, _true]);*/ // this wouldn't compile
+
+// pretty stoked about this ngl
