@@ -1030,16 +1030,16 @@ class Pattern extends Expression {
 
 // going to add a convenient helper for constructing generic types
 // the long way to do it would be like this:
-/*const list = new Lambda(Symbol.for("T"), new Let(Symbol.for("list"), new Factory(
-    Symbol.for("List"), () => ({
-        [Symbol.for("nil")]: [],
-        [Symbol.for("cons")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("list"))]
+/*const list = new Lambda(S("T"), new Let(S("list"), new Factory(
+    S("List"), () => ({
+        [S("nil")]: [],
+        [S("cons")]: [new Identifier(S("T")), new Identifier(S("list"))]
     })
-), new Identifier(Symbol.for("list"))));
-const makeMeANewList = () => new Call(list, new Literal(new Unknown(Symbol.for("T"))));
-const someBools = new Construct(makeMeANewList(), Symbol.for("cons"), [
-    _false, new Construct(makeMeANewList(), Symbol.for("cons"), [
-        _true, new Construct(makeMeANewList(), Symbol.for("nil"), [])
+), new Identifier(S("list"))));
+const makeMeANewList = () => new Call(list, new Literal(new Unknown(S("T"))));
+const someBools = new Construct(makeMeANewList(), S("cons"), [
+    _false, new Construct(makeMeANewList(), S("cons"), [
+        _true, new Construct(makeMeANewList(), S("nil"), [])
     ])
 ]);*/
 // but I think that can be automated a bit
@@ -1378,33 +1378,35 @@ class InvokeAuto extends Expression {
 /////////////////////////////////////////////////////////////////////////////////////
 // this area will be used to run tests.
 // first, defining some variables...
+const S = Symbol.for;
+
 const letTest = new Let(
-    Symbol.for("foo"), new OpaqueExpr("cat", new OpaqueType("animal")),
-    new Identifier(Symbol.for("foo"))
+    S("foo"), new OpaqueExpr("cat", new OpaqueType("animal")),
+    new Identifier(S("foo"))
 );
 letTest.debug(); / ✦ cat : ✦ animal /
 // but what happens when something is defined to be itself?
-const myselfTest = new Let(Symbol.for("myself"), new Identifier(Symbol.for("myself")), new Identifier(Symbol.for("myself")));
+const myselfTest = new Let(S("myself"), new Identifier(S("myself")), new Identifier(S("myself")));
 myselfTest.debug(); / ✦ myself : ? myself /
 // it turns out that it... kinda just works. weird...
 
 // let's test defining a function!
-const lambdaTest = new Lambda(Symbol.for("x"), new Identifier(Symbol.for("x")));
+const lambdaTest = new Lambda(S("x"), new Identifier(S("x")));
 lambdaTest.debug(); / λ : ? x → ? x /
 const callingTest = new Call(lambdaTest, new OpaqueExpr("cat", new OpaqueType("animal")));
 callingTest.debug(); / ✦ cat : ✦ animal /
 const callingTest2 = new Let(
-    Symbol.for("id"), lambdaTest,
-    new Call(new Identifier(Symbol.for("id")), new OpaqueExpr("cat", new OpaqueType("animal")))
+    S("id"), lambdaTest,
+    new Call(new Identifier(S("id")), new OpaqueExpr("cat", new OpaqueType("animal")))
 );
 callingTest2.debug(); / ✦ cat : ✦ animal /
 
 // some more complicated functions...
 // this one takes two arguments then returns the first
-const firstOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("x"))));
+const firstOne = new Lambda(S("x"), new Lambda(S("y"), new Identifier(S("x"))));
 firstOne.debug(); / λ : ? x → ? y → ? x /
 // while this one takes two arguments and returns the second
-const secondOne = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"), new Identifier(Symbol.for("y"))));
+const secondOne = new Lambda(S("x"), new Lambda(S("y"), new Identifier(S("y"))));
 secondOne.debug(); / λ : ? x → ? y → ? y /
 // let's see how they specialize when given an argument...
 const partialApplication1 = new Call(firstOne, new OpaqueExpr("cat", new OpaqueType("animal")));
@@ -1419,42 +1421,42 @@ fullApplication2.debug(); / ✦ triangle : ✦ shape /
 // everything works as desired!
 // but this one doesn't:
 const callMeOnMe = new Lambda(
-    Symbol.for("f"), new Call(new Identifier(Symbol.for("f")), new Identifier(Symbol.for("f")))
+    S("f"), new Call(new Identifier(S("f")), new Identifier(S("f")))
 );
 callMeOnMe/*.debug()*/; / Binding ? f to itself in ι f will cause an infinite loop /
 
 // what happens when you call a function recursively?
 const onMe = new Let(
-    Symbol.for("I'm going to loop myself!"), new Lambda(
-        Symbol.for("x"), new Call(new Identifier(Symbol.for("I'm going to loop myself!")), new Identifier(Symbol.for("x")))
+    S("I'm going to loop myself!"), new Lambda(
+        S("x"), new Call(new Identifier(S("I'm going to loop myself!")), new Identifier(S("x")))
     ),
-    new Identifier(Symbol.for("I'm going to loop myself!"))
+    new Identifier(S("I'm going to loop myself!"))
 );
 onMe.debug(); / λ : ? x → † 2 /; // returns an `Unknown` because the result type cannot be determined
 
 // try making some booleans
-const bool = new Factory(Symbol.for("Bool"), ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
+const bool = new Factory(S("Bool"), ({[S("true")]: [], [S("false")]: []}));
 bool.debug(); / Λ : Γ Bool (true, false) /
-const _true = new Construct(bool, Symbol.for("true"), []);
+const _true = new Construct(bool, S("true"), []);
 _true.debug(); / Θ : Ξ true : Δ Bool /
-const _false = new Construct(bool, Symbol.for("false"), []);
+const _false = new Construct(bool, S("false"), []);
 _false.debug(); / Θ : Ξ false : Δ Bool /
 
 // and what about a class to hold a bool?
-const boolHolder = new Factory(Symbol.for("BoolHolder"), ({[Symbol.for("mk")]: [bool]}));
+const boolHolder = new Factory(S("BoolHolder"), ({[S("mk")]: [bool]}));
 boolHolder.debug(); / Λ : Γ BoolHolder (mk<Γ Bool (true, false)>) /
-const falseHeld = new Construct(boolHolder, Symbol.for("mk"), [_false]);
+const falseHeld = new Construct(boolHolder, S("mk"), [_false]);
 falseHeld.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ mk : Δ BoolHolder /
 // let's make a function that encloses bools
-const hold = new Lambda(Symbol.for("b"), new Construct(
-    boolHolder, Symbol.for("mk"), [new Identifier(Symbol.for("b"))]
+const hold = new Lambda(S("b"), new Construct(
+    boolHolder, S("mk"), [new Identifier(S("b"))]
 ));
 hold.debug(); / λ : Δ Bool → Ξ mk : Δ BoolHolder /
 
 // classes are first-class objects now! check this one out:
-const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
-    new Identifier(Symbol.for("it")),
-    Symbol.for("mk"),
+const callMkTrueOnIt = new Lambda(S("it"), new Construct(
+    new Identifier(S("it")),
+    S("mk"),
     [_true]
 ));
 // this works, and automagically infers the needed type (the number here is just an arbitrary ID)
@@ -1463,84 +1465,84 @@ new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ
 
 // how 'bout another type? here's a few `Maybe`s for ya, straight out of Haskell
 // this is a lambda that returns a factory... a factory factory if you will
-const maybe = new Lambda(Symbol.for("x"), new Factory(
-    Symbol.for("Maybe"),
+const maybe = new Lambda(S("x"), new Factory(
+    S("Maybe"),
     ({
-        [Symbol.for("nothing")]: [],
-        [Symbol.for("just")]: [new Identifier(Symbol.for("x"))]
+        [S("nothing")]: [],
+        [S("just")]: [new Identifier(S("x"))]
     })
 ));
 maybe.debug(); / λ : ? x → Γ Maybe (nothing, just<? x>) /
-const callMeMaybe = new Construct(new Call(maybe, bool), Symbol.for("just"), [_true]);
+const callMeMaybe = new Construct(new Call(maybe, bool), S("just"), [_true]);
 callMeMaybe.debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ just : Δ Maybe /
 // it works! but it's kind of annoying to pass a parameter like that...
 // what if I'm lazy and don't want to add another `Call` every time I want to make a `Maybe`?
 // future rivu update: this test looks a little out of place now because the way I previously created it
 // has now been superseded by a new syntax
-const anotherMaybe = new GenericClass(Symbol.for("anotherMaybe"), [Symbol.for("T")], ({
-    [Symbol.for("nothing")]: [],
-    [Symbol.for("just")]: [new Identifier(Symbol.for("T"))]
+const anotherMaybe = new GenericClass(S("anotherMaybe"), [S("T")], ({
+    [S("nothing")]: [],
+    [S("just")]: [new Identifier(S("T"))]
 }));
 anotherMaybe.debug(); / Λ : Γ AnotherMaybe (nothing, just<? T>) /
-const callMeAgain = new Construct(anotherMaybe, Symbol.for("just"), [_false]);
+const callMeAgain = new Construct(anotherMaybe, S("just"), [_false]);
 callMeAgain.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ just : Δ AnotherMaybe /; // tada! `anotherMaybe` infers the type!
-const callOneMoTime = new Construct(anotherMaybe, Symbol.for("just"), [lambdaTest]);
+const callOneMoTime = new Construct(anotherMaybe, S("just"), [lambdaTest]);
 callOneMoTime.debug(); / Θ <λ : ? x → ? x> : Ξ just : Δ AnotherMaybe /; // it automatically works!
 
 // just for fun, what about a loopy type?
-const nat = new Let(Symbol.for("nat"), new Factory(
-    Symbol.for("Nat"), ({
-        [Symbol.for("zero")]: [],
-        [Symbol.for("succ")]: [new Identifier(Symbol.for("nat"))]
+const nat = new Let(S("nat"), new Factory(
+    S("Nat"), ({
+        [S("zero")]: [],
+        [S("succ")]: [new Identifier(S("nat"))]
     })
-), new Identifier(Symbol.for("nat")));
+), new Identifier(S("nat")));
 nat.debug(); / Λ : Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) /
-const _0 = new Construct(nat, Symbol.for("zero"), []);
+const _0 = new Construct(nat, S("zero"), []);
 _0.debug(); / Θ : Ξ zero : Δ Nat /
-const _1 = new Construct(nat, Symbol.for("succ"), [_0]);
+const _1 = new Construct(nat, S("succ"), [_0]);
 _1.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
-const _2 = new Construct(nat, Symbol.for("succ"), [_1]);
+const _2 = new Construct(nat, S("succ"), [_1]);
 _2.debug(); / Θ <Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat> : Ξ succ : Δ Nat /
 
 // let's try getting some fields!
-const basicClass = new Construct(boolHolder, Symbol.for("mk"), [_true]);
+const basicClass = new Construct(boolHolder, S("mk"), [_true]);
 basicClass.debug();
-const soTrue = new Destructure(basicClass, [Symbol.for("what")], new Identifier(Symbol.for("what")));
+const soTrue = new Destructure(basicClass, [S("what")], new Identifier(S("what")));
 soTrue.debug(); / Θ : Ξ true : Δ Bool /
-const not = new Lambda(Symbol.for("b"), new Pattern(new Identifier(Symbol.for("b")), undefined, {
-    [Symbol.for("true")]: _false,
-    [Symbol.for("false")]: _true
+const not = new Lambda(S("b"), new Pattern(new Identifier(S("b")), undefined, {
+    [S("true")]: _false,
+    [S("false")]: _true
 }));
 not.debug(); / λ : β (true<?>, false<?>) → Δ Bool /
 const flipIt = new Call(not, _true);
 flipIt.debug(); / Θ : Ξ false : Δ Bool /
 
 // what happens if I try to dereference a pattern?
-const numberOrZero = new Lambda(Symbol.for("n"), new Pattern(new Identifier(Symbol.for("n")), undefined, {
-    [Symbol.for("nothing")]: _0,
-    [Symbol.for("just")]: new Destructure(new Identifier(Symbol.for("n")), [Symbol.for("x")], new Identifier(Symbol.for("x")))
+const numberOrZero = new Lambda(S("n"), new Pattern(new Identifier(S("n")), undefined, {
+    [S("nothing")]: _0,
+    [S("just")]: new Destructure(new Identifier(S("n")), [S("x")], new Identifier(S("x")))
 }));
 numberOrZero.debug(); / λ : β (nothing<?>, just<*Δ Nat>) → Δ Nat /
-const nothin = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("nothing"), []));
+const nothin = new Call(numberOrZero, new Construct(anotherMaybe, S("nothing"), []));
 nothin.debug(); / Θ : Ξ zero : Δ Nat /
-const justOne = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("just"), [_1]));
+const justOne = new Call(numberOrZero, new Construct(anotherMaybe, S("just"), [_1]));
 justOne.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
 
 // the most complex function I've written yet.
-const isItEven = new Let(Symbol.for("is it even?"), new Lambda(Symbol.for("num"), new Pattern(new Identifier(Symbol.for("num")), undefined, {
-    [Symbol.for("zero")]: _true, // 0 is even...
-    [Symbol.for("succ")]: new Destructure(
-        new Identifier(Symbol.for("num")), [Symbol.for("num-1")],
-        new Pattern(new Identifier(Symbol.for("num-1")), undefined, {
-            [Symbol.for("zero")]: _false, // ... but 1 is not.
-            [Symbol.for("succ")]: new Destructure(
-                new Identifier(Symbol.for("num-1")), [Symbol.for("num-2")],
+const isItEven = new Let(S("is it even?"), new Lambda(S("num"), new Pattern(new Identifier(S("num")), undefined, {
+    [S("zero")]: _true, // 0 is even...
+    [S("succ")]: new Destructure(
+        new Identifier(S("num")), [S("num-1")],
+        new Pattern(new Identifier(S("num-1")), undefined, {
+            [S("zero")]: _false, // ... but 1 is not.
+            [S("succ")]: new Destructure(
+                new Identifier(S("num-1")), [S("num-2")],
                 // if n > 2, then its parity equals (it - 2)'s parity
-                new Call(new Identifier(Symbol.for("is it even?")), new Identifier(Symbol.for("num-2")))
+                new Call(new Identifier(S("is it even?")), new Identifier(S("num-2")))
             )
         })
     )
-})), new Identifier(Symbol.for("is it even?")));
+})), new Identifier(S("is it even?")));
 isItEven.debug(); / λ : β (zero<?>, succ<*β (zero<?>, succ<…>)>) → Δ Bool /
 const is1Even = new Call(isItEven, _1);
 is1Even.debug(); / Θ : Ξ false : Δ Bool /
@@ -1548,79 +1550,79 @@ const is2Even = new Call(isItEven, _2);
 is2Even.debug(); / Θ : Ξ true : Δ Bool /
 
 // sooooooo much inference...
-const list = new GenericClass(Symbol.for("list"), [Symbol.for("T")], ({
-    [Symbol.for("nil")]: [],
-    [Symbol.for("cons")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("list"))]
+const list = new GenericClass(S("list"), [S("T")], ({
+    [S("nil")]: [],
+    [S("cons")]: [new Identifier(S("T")), new Identifier(S("list"))]
 }));
 list.debug(); / Λ : Γ List (nil, cons<? T, *Γ List (nil, cons<…>)>) /
-const someBools = new Construct(list, Symbol.for("cons"), [
-    _false, new Construct(list, Symbol.for("cons"), [
-        _true, new Construct(list, Symbol.for("nil"), [])
+const someBools = new Construct(list, S("cons"), [
+    _false, new Construct(list, S("cons"), [
+        _true, new Construct(list, S("nil"), [])
     ])
 ]);
 someBools.debug(); / Θ <Θ : Ξ false : Δ Bool, Θ <Θ : Ξ true : Δ Bool, Θ : Ξ nil : Δ List> : Ξ cons : Δ List> : Ξ cons : Δ List /
-const aFewNats = new Construct(list, Symbol.for("cons"), [
-    _2, new Construct(list, Symbol.for("cons"), [
-        _1, new Construct(list, Symbol.for("nil"), [])
+const aFewNats = new Construct(list, S("cons"), [
+    _2, new Construct(list, S("cons"), [
+        _1, new Construct(list, S("nil"), [])
     ])
 ]);
 aFewNats.debug(); / extremely long because there are no special formatting rules for these types /
 
 // MULTIPLE generics?
 // yes this is an extremely contrived class but whatever
-const tuu = new GenericClass(Symbol.for("tuu"), [Symbol.for("T"), Symbol.for("U")], ({
-    [Symbol.for("mk")]: [new Identifier(Symbol.for("T")), new Identifier(Symbol.for("U")), new Identifier(Symbol.for("U"))],
+const tuu = new GenericClass(S("tuu"), [S("T"), S("U")], ({
+    [S("mk")]: [new Identifier(S("T")), new Identifier(S("U")), new Identifier(S("U"))],
 }));
 tuu.debug(); / Λ : Γ Tuu (mk<? T, ? U, ? U>) /
-const tuu1 = new Construct(tuu, Symbol.for("mk"), [_1, _true, _false]);
+const tuu1 = new Construct(tuu, S("mk"), [_1, _true, _false]);
 tuu1.debug(); / ... /
-const tuu2 = new Construct(tuu, Symbol.for("mk"), [_0, _2, _1]);
+const tuu2 = new Construct(tuu, S("mk"), [_0, _2, _1]);
 tuu2.debug(); / ... /
-const badTuu = new Construct(tuu, Symbol.for("mk"), [_1, _1, _true]);
+const badTuu = new Construct(tuu, S("mk"), [_1, _1, _true]);
 badTuu/*.debug()*/; / Wrong type for field #2 of Tuu.mk: expected Δ Nat but got Ξ true : Δ Bool /
 
 // ok, typeclass time!
-const coolness = new TypeclassFactory(Symbol.for("Coolness"), undefined, {[Symbol.for("cool")]: bool});
+const coolness = new TypeclassFactory(S("Coolness"), undefined, {[S("cool")]: bool});
 coolness.debug(); / Ը : Ր Coolness (cool<Γ Bool (true, false)>) /
-const boolIsCool = new Implement(coolness, bool, {[Symbol.for("cool")]: _true});
+const boolIsCool = new Implement(coolness, bool, {[S("cool")]: _true});
 boolIsCool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Bool (true, false) : Թ Coolness /
-const natIsUncool = new Implement(coolness, nat, {[Symbol.for("cool")]: _false});
+const natIsUncool = new Implement(coolness, nat, {[S("cool")]: _false});
 natIsUncool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Coolness /
 
 // let's also do a more complicated one
-const eq = new TypeclassFactory(Symbol.for("Eq"), Symbol.for("me"), {
-    [Symbol.for("equals")]: new FuncTypeLiteral(new Identifier(Symbol.for("me")),
-        new FuncTypeLiteral(new Identifier(Symbol.for("me")), bool)
+const same = new TypeclassFactory(S("Same"), S("me"), {
+    [S("equals")]: new FuncTypeLiteral(new Identifier(S("me")),
+        new FuncTypeLiteral(new Identifier(S("me")), bool)
     )
 });
-eq.debug(); / Ը : Ր Eq (equals<$ → $ → Δ Bool>) /
+same.debug(); / Ը : Ր Same (equals<$ → $ → Δ Bool>) /
 // let me write up some implementations rq
-const boolEquals = new Implement(eq, bool, {
-    [Symbol.for("equals")]: new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
-        new Pattern(new Identifier(Symbol.for("x")), undefined, {
-            [Symbol.for("true")]: new Identifier(Symbol.for("y")),
-            [Symbol.for("false")]: new Pattern(new Identifier(Symbol.for("y")), undefined, {
-                [Symbol.for("true")]: _false,
-                [Symbol.for("false")]: _true,
+const boolEquals = new Implement(same, bool, {
+    [S("equals")]: new Lambda(S("x"), new Lambda(S("y"),
+        new Pattern(new Identifier(S("x")), undefined, {
+            [S("true")]: new Identifier(S("y")),
+            [S("false")]: new Pattern(new Identifier(S("y")), undefined, {
+                [S("true")]: _false,
+                [S("false")]: _true,
             })
         })
     ))
 });
-boolEquals.debug(); / չ (equals<λ » Δ Bool → Δ Bool → Δ Bool>) : impl for Γ Bool (true, false) : Թ Eq /
-const natEquals = new Implement(eq, nat, {
-    [Symbol.for("equals")]: new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
-        new Pattern(new Identifier(Symbol.for("x")), undefined, {
-            [Symbol.for("zero")]: new Pattern(new Identifier(Symbol.for("y")), undefined, {
-                [Symbol.for("zero")]: _true,
-                [Symbol.for("succ")]: _false,
+boolEquals.debug(); / չ (equals<λ » Δ Bool → Δ Bool → Δ Bool>) : impl for Γ Bool (true, false) : Թ Same /
+const natEquals = new Implement(same, nat, {
+    [S("equals")]: new Lambda(S("x"), new Lambda(S("y"),
+        new Pattern(new Identifier(S("x")), undefined, {
+            [S("zero")]: new Pattern(new Identifier(S("y")), undefined, {
+                [S("zero")]: _true,
+                [S("succ")]: _false,
             }),
-            [Symbol.for("succ")]: new Pattern(new Identifier(Symbol.for("y")), undefined, {
-                [Symbol.for("zero")]: _false,
-                [Symbol.for("succ")]: new Destructure(new Identifier(Symbol.for("x")), [Symbol.for("x-1")],
-                    new Destructure(new Identifier(Symbol.for("y")), [Symbol.for("y-1")],
+            [S("succ")]: new Pattern(new Identifier(S("y")), undefined, {
+                [S("zero")]: _false,
+                [S("succ")]: new Destructure(new Identifier(S("x")), [S("x-1")],
+                    new Destructure(new Identifier(S("y")), [S("y-1")],
                         new Call(
-                            new Call(new InvokeAuto(eq, Symbol.for("equals")), new Identifier(Symbol.for("x-1"))),
-                            new Identifier(Symbol.for("y-1"))
+                            new Call(new InvokeAuto(same, S("equals")), new Identifier(S("x-1"))),
+                            new Identifier(S("y-1"))
                         )
                     )
                 ),
@@ -1628,19 +1630,19 @@ const natEquals = new Implement(eq, nat, {
         })
     ))
 });
-natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Eq /
+natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Same /
 // testing automatic typeclass resolution
-const twoEnv = [[Symbol.for("beq"), boolEquals], [Symbol.for("neq"), natEquals]] as DebugBindings;
-new InvokeAuto(eq, Symbol.for("equals")).debug(twoEnv); / 2 overloads (λ » Δ Bool → Δ Bool → Δ Bool, λ » Δ Nat → Δ Nat → Δ Bool) /
-new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(twoEnv); / Θ : Ξ false : Δ Bool /
-new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _2), _2).debug(twoEnv); / Θ : Ξ true : Δ Bool /
+const twoEnv = [[S("beq"), boolEquals], [S("neq"), natEquals]] as DebugBindings;
+new InvokeAuto(same, S("equals")).debug(twoEnv); / 2 overloads (λ » Δ Bool → Δ Bool → Δ Bool, λ » Δ Nat → Δ Nat → Δ Bool) /
+new Call(new Call(new InvokeAuto(same, S("equals")), _true), _false).debug(twoEnv); / Θ : Ξ false : Δ Bool /
+new Call(new Call(new InvokeAuto(same, S("equals")), _2), _2).debug(twoEnv); / Θ : Ξ true : Δ Bool /
 // when there are multiple possible overloads but they all return the same type
 // they get collapsed into one. see below...
-const tooManyOverloads = [[Symbol.for("beq1"), boolEquals], [Symbol.for("beq2"), boolEquals]] as DebugBindings;
-new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(tooManyOverloads); / Θ : Ξ false : Δ Bool /
+const tooManyOverloads = [[S("beq1"), boolEquals], [S("beq2"), boolEquals]] as DebugBindings;
+new Call(new Call(new InvokeAuto(same, S("equals")), _true), _false).debug(tooManyOverloads); / Θ : Ξ false : Δ Bool /
 // ... and below.
-const equate = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
-    new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), new Identifier(Symbol.for("x"))), new Identifier(Symbol.for("y")))
+const equate = new Lambda(S("x"), new Lambda(S("y"),
+    new Call(new Call(new InvokeAuto(same, S("equals")), new Identifier(S("x"))), new Identifier(S("y")))
 ));
 equate.debug(twoEnv); / λ : 2 overloads (Δ Bool → Δ Bool → Δ Bool, Δ Nat → Δ Nat → Δ Bool) /
 const doesItEqual1 = new Call(equate, _1);
@@ -1649,8 +1651,8 @@ const yesItDoes = new Call(doesItEqual1, _1);
 yesItDoes.debug(twoEnv); / Θ : Ξ true : Δ Bool /
 
 // I also made `Pattern` use overloads if it finds mismatched types because ... why not
-const zeroOrTrue = new Lambda(Symbol.for("num"), new Pattern(new Identifier(Symbol.for("num")), undefined, {
-    [Symbol.for("zero")]: _0,
-    [Symbol.for("succ")]: _true
+const zeroOrTrue = new Lambda(S("num"), new Pattern(new Identifier(S("num")), undefined, {
+    [S("zero")]: _0,
+    [S("succ")]: _true
 }));
 zeroOrTrue.debug(); / λ : β (zero<?>, succ<?>) → 2 overloads (Ξ zero : Δ Nat, Ξ true : Δ Bool) /
