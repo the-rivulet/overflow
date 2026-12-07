@@ -3,7 +3,7 @@
 // and number, string, number => number, Foo, *, etc... are their types
 abstract class Data {
     private readonly _data!: void; // this stops unwanted things from being counted as `Data`
-    toString(verbose = true) { return "<data>"; }
+    toString(verbose = true) { return "[unrendered data]"; }
 }
 // sometimes there isn't a useful piece of data (for example if this is a placeholder)
 class Mystery extends Data {
@@ -133,14 +133,23 @@ class TypeDeclaration extends Value {
 // note that `Expression`s are not `Data`, because when I say `const x = 2 + 4`, I want to evaluate the
 // right hand side before putting it into the variable
 // so "2 + 4" can't be `Data`, but `6` can be `Data`
+type DebugBindings = [symbol, Expression][];
 abstract class Expression {
     abstract toString(): string;
     abstract checkExprType(env: Environment): Value;
     abstract evalExpr(env: Environment): Value;
-    debug(env = new Environment()) {
+    debug(bindings: DebugBindings = [], env = new Environment()) {
         try {
-            this.checkExprType(env).toString(); // check its type
-            console.log(this.evalExpr(env).toString());
+            // bind all the variables in `bindings`, going from the inside out
+            let expr: Expression = this, depth = 0;
+            while(depth < bindings.length) {
+                depth++;
+                const binding = bindings.at(-depth)!;
+                expr = new Let(...binding, expr);
+            }
+            // then finally evaluate the result
+            expr.checkExprType(env).toString(); // check its type to make sure it's valid
+            console.log(expr.evalExpr(env).toString());
         } catch(e) {
             if(e instanceof Error) console.warn(e.message);
             else throw e;
@@ -363,6 +372,23 @@ class Call extends Expression {
             if(func == arg) throw new Error(`Binding ${func.toString()} to itself in ${this.func.toString()} will cause an infinite loop`);
             func.bind(new FuncType(arg, returnType));
             return returnType;
+        } else if(func instanceof OverloadTypes) {
+            // check which overloads, if any, match this call
+            const actual = arg.prune();
+            const validOverloads = func.overloadTypes.filter(overload => {
+                if(!(overload instanceof FuncType)) return false;
+                const expected = overload.argType.prune();
+                // unknowns are always valid
+                if(actual instanceof Unknown || expected instanceof Unknown) return true;
+                return arg.coercesTo(expected);
+            }) as FuncType[];
+            if(!validOverloads.length) {
+                throw new Error(`No overload from ${func.signature.id.description}.${func.method.description} accepts ${this.argument.toString()} (${arg.toString()})`);
+            }
+            // if only 1 overload matches this call, return it, otherwise return all matches
+            // and let someone else take care of the disambiguation
+            if(validOverloads.length == 1) return validOverloads[0]!.specialize(arg);
+            return new OverloadTypes(validOverloads.map(o => o.specialize(arg)), func.signature, func.method);
         }
         // ... but if it's neither, that's not good
         if(!(func instanceof FuncType)) {
@@ -380,8 +406,9 @@ class Call extends Expression {
     evalExpr(env: Environment) {
         // to evaluate a `Call` expression, add the argument to the context then evaluate the body
         const func = this.func.evalExpr(env).tryUnwrap();
-        if(!(func instanceof Func)) throw new Error(`${this.func.toString()} is not callable, it is: ${func.toString()}`);
         const arg = this.argument.evalExpr(env);
+        if(func instanceof Overloads) return func.tryEvery(arg);
+        else if(!(func instanceof Func)) throw new Error(`${this.func.toString()} is not callable, it is: ${func.toString()}`);
         const newEnv = func.context.and(func.lambda.argument, arg);
         return func.lambda.body.evalExpr(newEnv);
     }
@@ -574,7 +601,7 @@ class FieldData extends Data {
         const x = this.fields;
         if(verbose) {
             // make the inner items non-verbose
-            return `η ${`${this.name.description}${x != undefined ? (x.length ? `<${x!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`})`;
+            return `η ${`${this.name.description}${x != undefined ? (x.length ? `<${x!.map(y => y.toString(false)).join(", ")}>` : "") : "<?>"}`}`;
         } else {
             return `η ${this.name.description}`;
         }
@@ -828,6 +855,15 @@ class Pattern extends Expression {
         } else if(type instanceof Specification) {
             validConstructors = new Set(Reflect.ownKeys(type.factory.constructors) as symbol[]);
             requiredConstructors = [...validConstructors];
+        } else if(type instanceof Blueprint) {
+            // luckily we already have a way to handle blueprints
+            blueprint = type;
+            for(const cons of myCases) {
+                // add any missing cases
+                if(!(cons in blueprint.constructors)) {
+                    blueprint.constructors[cons] = undefined;
+                }
+            }
         } else {
             throw new Error(`${this.object.toString()} is not pattern-matchable, it is: ${type.toString()}`);
         }
@@ -881,7 +917,7 @@ class Pattern extends Expression {
                 if(bodyType.coercesTo(generalized)) {
                     resultType = generalized;
                 } else {
-                    throw new Error(`Arm #${i}'s type (${bodyType.toString()}) is not assignable to arm #0's type (${resultType.toString()})`);
+                    throw new Error(`Arm #${i + 1}'s type (${bodyType.toString()}) is not assignable to arm #0's type (${resultType.toString()})`);
                 }
             }
         });
@@ -1007,6 +1043,9 @@ class Self extends Value {
     toString() {
         return "$";
     }
+    assignableTo(other: Value) {
+        return other instanceof Self && this.name == other.name;
+    }
 }
 class TypeclassFactory extends Expression {
     // typeclasses are actually a lot like classes
@@ -1087,6 +1126,10 @@ class Implement extends Expression {
         if(!(specialized instanceof TCSignature)) {
             throw new Error(`Could not specialize typeclass ${signatureX.id.description} for ${signature.id.description}`);
         }
+        // temporarily add this to its own env so that it can see itself for recursion
+        const selfInstance = new TCConstructor(signature, specialized);
+        const name = `impl for ${signature.id.description}`;
+        const newEnv = env.and(Symbol(name), new OpaqueValue(name, () => selfInstance));
         // ensure that the given implementation implements exactly what is called for
         const fields = Reflect.ownKeys(this.implementation) as symbol[];
         const required = Reflect.ownKeys(specialized.requirements) as symbol[];
@@ -1098,12 +1141,12 @@ class Implement extends Expression {
         }
         for(const field of required) {
             const expected = specialized.requirements[field]!;
-            const actual = this.implementation[field]!.checkExprType(env);
+            const actual = this.implementation[field]!.checkExprType(newEnv);
             if(!actual.coercesTo(expected)) {
-                throw new Error(`Wrong type for typeclass implementation of ${field.description} (expected ${expected.toString()} but got ${actual.toString()})`);
+                throw new Error(`Incorrect implementation of ${signatureX.id.description}.${field.description} (expected ${expected.toString()} but got ${actual.toString()})`);
             }
         }
-        return new TCConstructor(signature, specialized);
+        return selfInstance;
     }
     evalExpr(env: Environment) {
         // get all the relevant info
@@ -1117,17 +1160,29 @@ class Implement extends Expression {
         if(!(tcSignature instanceof TCSignature)) throw new Error("Object's typeclass does not have a valid signature");
         const specialized = tcSignature.inst.for(classSignature.inst);
         if(!(specialized instanceof TCSignature)) throw new Error(`Could not specialize typeclass ${tcSignature.id.description} for ${classSignature.id.description}`);
+        // yeah it's backpatching time again!!
+        // this is necessary because a lot of types compare themselves recursively
+        const selfType = new TCConstructor(classSignature, specialized);
+        const selfName = Symbol(`self ${classSignature.id.description ?? "instance"}`);
+        const implementationEnv = env.and(
+            selfName,
+            new OpaqueValue(selfName.description!, () => selfType)
+        );
+
         // add some explicit type declarations to help the type checker
         const required = Reflect.ownKeys(specialized.requirements) as symbol[];
         const impls: SymTable = {};
         for(const field of required) {
-            const rawValue = this.implementation[field]!.evalExpr(env);
+            const rawValue = this.implementation[field]!.evalExpr(implementationEnv);
             const declaredType = specialized.requirements[field]!.tryNormalize();
             impls[field] = new TypeDeclaration(rawValue, declaredType);
         }
-        return new Implementation(typeclass, cls, impls, specialized);
+        const result = new Implementation(typeclass, cls, impls, specialized);
+        implementationEnv.bindings[selfName] = result;
+        return result;
     }
 }
+
 // call a method from a typeclass
 class Invoke extends Expression {
     constructor(public instance: Expression, public method: symbol) { super(); }
@@ -1145,6 +1200,86 @@ class Invoke extends Expression {
         const method = instance.implementation[this.method];
         if(!method) throw new Error(`${this.instance.toString()} does not have an implementation for ${this.method.description}`);
         return method;
+    }
+}
+
+// ok, the basics of typeclasses are in place.
+// but you know what would be really cool? automatically finding an appropriate typeclass in the environment and using it
+// that would be epic
+// correction: that *will* be epic and I am about to do it
+// first, I need something similar to `Blueprint` that can hold multiple possible overloads until one is picked
+class OverloadTypesData extends Data {
+    constructor(public overloadTypes: Value[], public signature: TCSignature, public method: symbol) { super(); }
+    toString(verbose = true) { return `${this.overloadTypes.length} overloads from ${this.signature.id.description}.${this.method.description}${verbose ? ` (${this.overloadTypes.map(x => x.toString()).join(", ")})` : ""}`; }
+}
+class OverloadTypes extends Value {
+    constructor(public overloadTypes: Value[], public signature: TCSignature, public method: symbol) { super(new OverloadTypesData(overloadTypes, signature, method)); }
+    // coercion *can* work on overloads, but every possible overload type has to work
+    assignableTo(target: Value) {
+        return this.overloadTypes.length > 0 && this.overloadTypes.every(type => type.coercesTo(target));
+    }
+    assignableFrom(source: Value) {
+        return this.overloadTypes.length > 0 && this.overloadTypes.every(type => source.coercesTo(type));
+    }
+}
+// of course, those will need to be handled in other expressions...
+// and unlike `Blueprint`, they can remain even at runtime
+// which means there will need to be a separate class to handle the runtime version... ugh
+class OverloadsData extends Data {
+    constructor(public overloads: Value[], public tc: Typeclass, public method: symbol) { super(); }
+    toString(verbose = true) { return `${this.overloads.length} overloads from ${this.tc.factory.id.description}.${this.method.description}${verbose ? ` (${this.overloads.map(x => x.toString()).join(", ")})` : ""}`; }
+}
+class Overloads extends Value {
+    constructor(public overloads: Value[], public tc: Typeclass, public method: symbol) { super(new OverloadsData(overloads, tc, method)); }
+    tryEvery(arg: Value) {
+        // the normal `Call.evalExpr()` flow goes like this:
+        /*const func = ..., arg = ...;
+        if(!(func instanceof Func)) throw new Error(`${this.func.toString()} is not callable, it is: ${func.toString()}`);
+        const newEnv = func.context.and(func.lambda.argument, arg);
+        return func.lambda.body.evalExpr(newEnv);*/
+        // so we'll basically do that but on every candidate
+        const valid = this.overloads.flatMap(overload => {
+            const o = overload.tryUnwrap();
+            if(!(o instanceof Func)) return [];
+            if(!(arg.getType().coercesTo((o.getType() as FuncType).argType))) return [];
+            const newEnv = o.context.and(o.lambda.argument, arg);
+            return [o.lambda.body.evalExpr(newEnv)];
+        });
+        return valid.length == 1 ? valid[0]! : new Overloads(valid, this.tc, this.method);
+    }
+}
+
+class InvokeAuto extends Expression {
+    constructor(public typeclass: Expression, public method: symbol) { super(); }
+    toString() { return `${this.typeclass.toString()}.${this.method.description}`; }
+    checkExprType(env: Environment) {
+        const tc = this.typeclass.checkExprType(env);
+        if(!(tc instanceof TCSignature)) throw new Error(`${this.typeclass.toString()} does not have a typeclass signature, it is: ${tc.toString()}`);
+        const variables = Reflect.ownKeys(env.all()) as symbol[];
+        const instances = [...new Set(variables.flatMap(v => {
+            const value = env.get(v).getType().prune();
+            return value instanceof TCConstructor && value.tcSpec.factory == tc.inst.factory ? [value] : [];
+        }))];
+        if(!instances.length) throw new Error(`Didn't find any instances for ${tc.id.description}.${this.method.description} in ${env.toString()}`); 
+        // get the method type! return all overloads if there are multiple
+        const methodTypes = instances.map(i => i.tcSignature.requirements[this.method]!);
+        return methodTypes.length == 1 ? methodTypes[0]! : new OverloadTypes(methodTypes, tc, this.method);
+    }
+    evalExpr(env: Environment) {
+        const tc = this.typeclass.evalExpr(env);
+        if(!(tc instanceof Typeclass)) throw new Error(`${this.typeclass.toString()} is not a typeclass, it is: ${tc.toString()}`);
+        const variables = Reflect.ownKeys(env.all()) as symbol[];
+        const instances = [...new Set(variables
+            .map(v => env.get(v))
+            .filter(value =>
+                value instanceof Implementation &&
+                value.typeclass.factory == tc.factory &&
+                value.implementation[this.method] != undefined
+            ))] as Implementation[];
+        if(!instances.length) throw new Error(`During runtime, didn't find any instances in ${env.toString()}`);
+        // get the method! TODO: return all overloads if there are multiple
+        const methods = instances.map(i => i.implementation[this.method]!);
+        return methods.length == 1 ? methods[0]! : new Overloads(methods, tc, this.method);
     }
 }
 
@@ -1356,9 +1491,9 @@ badTuu/*.debug()*/; / Wrong type for field #2 of Tuu.mk: expected Δ Nat but got
 const coolness = new TypeclassFactory(Symbol.for("Coolness"), undefined, {[Symbol.for("cool")]: bool});
 coolness.debug(); / Ը : Ր Coolness (cool<Γ Bool (true, false)>) /
 const boolIsCool = new Implement(coolness, bool, {[Symbol.for("cool")]: _true});
-boolIsCool.debug(); / չ (cool<Θ : Ξ true : Δ Bool>) : impl for Γ Bool (true, false) : Թ Coolness /
+boolIsCool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Bool (true, false) : Թ Coolness /
 const natIsUncool = new Implement(coolness, nat, {[Symbol.for("cool")]: _false});
-natIsUncool.debug(); / չ (cool<Θ : Ξ false : Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Coolness /
+natIsUncool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Coolness /
 
 // let's also do a more complicated one
 const eq = new TypeclassFactory(Symbol.for("Eq"), Symbol.for("me"), {
@@ -1367,7 +1502,7 @@ const eq = new TypeclassFactory(Symbol.for("Eq"), Symbol.for("me"), {
     )
 });
 eq.debug(); / Ը : Ր Eq (equals<$ → $ → Δ Bool>) /
-// default implementations don't exist yet so you have to do this manually
+// let me write up some implementations rq
 const boolEquals = new Implement(eq, bool, {
     [Symbol.for("equals")]: new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
         new Pattern(new Identifier(Symbol.for("x")), undefined, {
@@ -1380,7 +1515,35 @@ const boolEquals = new Implement(eq, bool, {
     ))
 });
 boolEquals.debug(); / չ (equals<λ » Δ Bool → Δ Bool → Δ Bool>) : impl for Γ Bool (true, false) : Թ Eq /
-new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _true), _false).debug(); / Θ : Ξ false : Δ Bool /
-new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _true), _true).debug(); / Θ : Ξ true : Δ Bool /
-new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _false), _false).debug(); / Θ : Ξ true : Δ Bool /
-new Call(new Call(new Invoke(boolEquals, Symbol.for("equals")), _false), _true).debug(); / Θ : Ξ false : Δ Bool /
+const natEquals = new Implement(eq, nat, {
+    [Symbol.for("equals")]: new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
+        new Pattern(new Identifier(Symbol.for("x")), undefined, {
+            [Symbol.for("zero")]: new Pattern(new Identifier(Symbol.for("y")), undefined, {
+                [Symbol.for("zero")]: _true,
+                [Symbol.for("succ")]: _false,
+            }),
+            [Symbol.for("succ")]: new Pattern(new Identifier(Symbol.for("y")), undefined, {
+                [Symbol.for("zero")]: _false,
+                [Symbol.for("succ")]: new Destructure(new Identifier(Symbol.for("x")), [Symbol.for("x-1")],
+                    new Destructure(new Identifier(Symbol.for("y")), [Symbol.for("y-1")],
+                        new Call(
+                            new Call(new InvokeAuto(eq, Symbol.for("equals")), new Identifier(Symbol.for("x-1"))),
+                            new Identifier(Symbol.for("y-1"))
+                        )
+                    )
+                ),
+            })
+        })
+    ))
+});
+natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Eq /
+// testing automatic typeclass resolution
+const twoEnv = [[Symbol.for("beq"), boolEquals], [Symbol.for("neq"), natEquals]] as DebugBindings;
+new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(twoEnv); / Θ : Ξ false : Δ Bool /
+new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _2), _2).debug(twoEnv); / Θ : Ξ true : Δ Bool /
+new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), new OpaqueExpr("cat", new OpaqueType("animal"))), _2)/*.debug(twoEnv)*/;
+// ^^ this would give an error: No overload of Eq.equals accepts cat (✦ animal)
+// I guess I should also see what happens if I put too many overloads...
+const tooManyOverloads = [[Symbol.for("beq1"), boolEquals], [Symbol.for("beq2"), boolEquals]] as DebugBindings;
+new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(tooManyOverloads);
+    / 2 overloads from Eq.equals (Θ : Ξ false : Δ Bool, Θ : Ξ false : Δ Bool) /; // that's about what I expected
