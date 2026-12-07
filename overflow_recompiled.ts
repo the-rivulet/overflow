@@ -383,12 +383,15 @@ class Call extends Expression {
                 return arg.coercesTo(expected);
             }) as FuncType[];
             if(!validOverloads.length) {
-                throw new Error(`No overload from ${func.signature.id.description}.${func.method.description} accepts ${this.argument.toString()} (${arg.toString()})`);
+                throw new Error(`No overload accepts ${this.argument.toString()} (${arg.toString()}), accepted types are: ${func.overloadTypes.filter(o => o instanceof FuncType).map(t => t.argType.toString()).join(", ")}`);
             }
-            // if only 1 overload matches this call, return it, otherwise return all matches
+            const results = validOverloads.map(o => o.specialize(arg));
+            // if all results are the same, un-overload, otherwise return all matches
             // and let someone else take care of the disambiguation
-            if(validOverloads.length == 1) return validOverloads[0]!.specialize(arg);
-            return new OverloadTypes(validOverloads.map(o => o.specialize(arg)), func.signature, func.method);
+            if(results.length == 1 || results.every((o) => o.assignableTo(results[0]!))) {
+                return results[0]!;
+            }
+            return new OverloadTypes(results);
         }
         // ... but if it's neither, that's not good
         if(!(func instanceof FuncType)) {
@@ -916,8 +919,14 @@ class Pattern extends Expression {
                 const generalized = resultType.tryGeneralize();
                 if(bodyType.coercesTo(generalized)) {
                     resultType = generalized;
+                } else if(resultType instanceof OverloadTypes) {
+                    // if there are already multiple overloads, but *none of them work*
+                    // then add a new overload
+                    if(!resultType.overloadTypes.some(o => bodyType.coercesTo(o))) {
+                        resultType.overloadTypes.push(bodyType);
+                    }
                 } else {
-                    throw new Error(`Arm #${i + 1}'s type (${bodyType.toString()}) is not assignable to arm #0's type (${resultType.toString()})`);
+                    resultType = new OverloadTypes([resultType, bodyType]);
                 }
             }
         });
@@ -1111,13 +1120,11 @@ class Implement extends Expression {
         // check all the relevant types...
         const signature = this.cls.checkExprType(env), signatureX = this.typeclass.checkExprType(env);
         if(signature instanceof Unknown) {
-            // TODO
-            throw new Error("not implemented");
+            throw new Error("Implement for unknown class is not implemented yet");
         }
         if(!(signature instanceof Signature)) throw new Error(`${this.cls.toString()} doesn't have a class signature`);
         if(signatureX instanceof Unknown) {
-            // TODO
-            throw new Error("also not implemented");
+            throw new Error("Implement unknown typeclass is not implemented yet");
         }
         if(!(signatureX instanceof TCSignature)) throw new Error(`${this.typeclass.toString()} doesn't have a typeclass signature`);
         // specialize the typeclass signature
@@ -1209,11 +1216,11 @@ class Invoke extends Expression {
 // correction: that *will* be epic and I am about to do it
 // first, I need something similar to `Blueprint` that can hold multiple possible overloads until one is picked
 class OverloadTypesData extends Data {
-    constructor(public overloadTypes: Value[], public signature: TCSignature, public method: symbol) { super(); }
-    toString(verbose = true) { return `${this.overloadTypes.length} overloads from ${this.signature.id.description}.${this.method.description}${verbose ? ` (${this.overloadTypes.map(x => x.toString()).join(", ")})` : ""}`; }
+    constructor(public overloadTypes: Value[]) { super(); }
+    toString(verbose = true) { return `${this.overloadTypes.length} overloads${verbose ? ` (${this.overloadTypes.map(x => x.toString()).join(", ")})` : ""}`; }
 }
 class OverloadTypes extends Value {
-    constructor(public overloadTypes: Value[], public signature: TCSignature, public method: symbol) { super(new OverloadTypesData(overloadTypes, signature, method)); }
+    constructor(public overloadTypes: Value[]) { super(new OverloadTypesData(overloadTypes)); }
     // coercion *can* work on overloads, but every possible overload type has to work
     assignableTo(target: Value) {
         return this.overloadTypes.length > 0 && this.overloadTypes.every(type => type.coercesTo(target));
@@ -1226,11 +1233,11 @@ class OverloadTypes extends Value {
 // and unlike `Blueprint`, they can remain even at runtime
 // which means there will need to be a separate class to handle the runtime version... ugh
 class OverloadsData extends Data {
-    constructor(public overloads: Value[], public tc: Typeclass, public method: symbol) { super(); }
-    toString(verbose = true) { return `${this.overloads.length} overloads from ${this.tc.factory.id.description}.${this.method.description}${verbose ? ` (${this.overloads.map(x => x.toString()).join(", ")})` : ""}`; }
+    constructor(public overloads: Value[]) { super(); }
+    toString(verbose = true) { return `${this.overloads.length} overloads${verbose ? ` (${this.overloads.map(x => x.toString()).join(", ")})` : ""}`; }
 }
 class Overloads extends Value {
-    constructor(public overloads: Value[], public tc: Typeclass, public method: symbol) { super(new OverloadsData(overloads, tc, method)); }
+    constructor(public overloads: Value[]) { super(new OverloadsData(overloads)); }
     tryEvery(arg: Value) {
         // the normal `Call.evalExpr()` flow goes like this:
         /*const func = ..., arg = ...;
@@ -1245,7 +1252,7 @@ class Overloads extends Value {
             const newEnv = o.context.and(o.lambda.argument, arg);
             return [o.lambda.body.evalExpr(newEnv)];
         });
-        return valid.length == 1 ? valid[0]! : new Overloads(valid, this.tc, this.method);
+        return (valid.length == 1 || valid.every((o) => o.assignableTo(valid[0]!))) ? valid[0]! : new Overloads(valid);
     }
 }
 
@@ -1263,7 +1270,7 @@ class InvokeAuto extends Expression {
         if(!instances.length) throw new Error(`Didn't find any instances for ${tc.id.description}.${this.method.description} in ${env.toString()}`); 
         // get the method type! return all overloads if there are multiple
         const methodTypes = instances.map(i => i.tcSignature.requirements[this.method]!);
-        return methodTypes.length == 1 ? methodTypes[0]! : new OverloadTypes(methodTypes, tc, this.method);
+        return methodTypes.length == 1 ? methodTypes[0]! : new OverloadTypes(methodTypes);
     }
     evalExpr(env: Environment) {
         const tc = this.typeclass.evalExpr(env);
@@ -1279,7 +1286,7 @@ class InvokeAuto extends Expression {
         if(!instances.length) throw new Error(`During runtime, didn't find any instances in ${env.toString()}`);
         // get the method! TODO: return all overloads if there are multiple
         const methods = instances.map(i => i.implementation[this.method]!);
-        return methods.length == 1 ? methods[0]! : new Overloads(methods, tc, this.method);
+        return methods.length == 1 ? methods[0]! : new Overloads(methods);
     }
 }
 
@@ -1541,9 +1548,23 @@ natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for
 const twoEnv = [[Symbol.for("beq"), boolEquals], [Symbol.for("neq"), natEquals]] as DebugBindings;
 new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(twoEnv); / Θ : Ξ false : Δ Bool /
 new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _2), _2).debug(twoEnv); / Θ : Ξ true : Δ Bool /
-new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), new OpaqueExpr("cat", new OpaqueType("animal"))), _2)/*.debug(twoEnv)*/;
-// ^^ this would give an error: No overload of Eq.equals accepts cat (✦ animal)
-// I guess I should also see what happens if I put too many overloads...
+// when there are multiple possible overloads but they all return the same type
+// they get collapsed into one. see below...
 const tooManyOverloads = [[Symbol.for("beq1"), boolEquals], [Symbol.for("beq2"), boolEquals]] as DebugBindings;
-new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(tooManyOverloads);
-    / 2 overloads from Eq.equals (Θ : Ξ false : Δ Bool, Θ : Ξ false : Δ Bool) /; // that's about what I expected
+new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(tooManyOverloads); / Θ : Ξ false : Δ Bool /
+// ... and below.
+const equate = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
+    new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), new Identifier(Symbol.for("x"))), new Identifier(Symbol.for("y")))
+));
+equate.debug(twoEnv); / λ : ? x → ? y → Δ Bool /
+const doesItEqual1 = new Call(equate, _1);
+doesItEqual1.debug(twoEnv); / λ : *Δ Nat → Δ Bool /
+const yesItDoes = new Call(doesItEqual1, _1);
+yesItDoes.debug(twoEnv); / Θ : Ξ true : Δ Bool /
+
+// I also made `Pattern` use overloads if it finds mismatched types because ... why not
+const zeroOrTrue = new Lambda(Symbol.for("num"), new Pattern(new Identifier(Symbol.for("num")), undefined, {
+    [Symbol.for("zero")]: _0,
+    [Symbol.for("succ")]: _true
+}));
+zeroOrTrue.debug(); / λ : *β (zero<?>, succ<?>) → 2 overloads (Ξ zero : Δ Nat, Ξ true : Δ Bool) /
