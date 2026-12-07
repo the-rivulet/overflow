@@ -56,12 +56,55 @@ abstract class Value {
     }
 }
 
+// some helpers for dealing with types
+function equivalentTypes(a: Value, b: Value) {
+    // returns true only if these types are mutually assignable and neither is `Unknown`
+    if(a == b) return true;
+    const left = a.prune(), right = b.prune();
+    if(left == right) return true;
+    if(left instanceof Unknown || right instanceof Unknown) return false;
+    return left.coercesTo(right) && right.coercesTo(left);
+}
+function uniqueTypes(types: Value[]): Value[] {
+    // removes duplicate types from a list
+    const result: Value[] = [];
+    for(const type of types) {
+        if(!result.some(existing => equivalentTypes(existing, type))) result.push(type);
+    }
+    return result;
+}
+function intersectTypes(a: Value, b: Value): Value | undefined {
+    // returns the narrower of the two types
+    if(a == b) return a;
+    const left = a.prune(), right = b.prune();
+    if(left == right) return left;
+    if(left instanceof Unknown || right instanceof Unknown) return undefined;
+    if(left.coercesTo(right)) return left;
+    if(right.coercesTo(left)) return right;
+    return undefined;
+}
+
 // this one is pretty special. it represents something that I don't know yet
 // once I figure it out, it can be mutated to show its computed type to everyone
 class Unknown extends Value {
     static howManyMetas = 0;
     public binding?: Value;
     constructor(public name: symbol) { super(new Mystery(name.description!)); }
+    addOverloads(options: Value[]): Value[] {
+        // put this into OVERLOAD MODE, giving it multiple possible options
+        // if it was already in OVERLOAD, only options compatible with the previous ones will be kept
+        const choices = uniqueTypes(options);
+        if(!choices.length) return [];
+        const previous = this.binding instanceof OverloadTypes
+            ? this.binding.overloadTypes
+            : this.binding ? [this.binding] : undefined;
+        const compatible = previous
+            ? uniqueTypes(previous.flatMap(old => choices.map(option => intersectTypes(old, option)).filter(value => value != undefined)))
+            : choices;
+        if(!compatible.length) return [];
+        this.binding = compatible.length == 1 ? compatible[0]! : new OverloadTypes(compatible);
+        return compatible;
+    }
     static nextMetavariable() {
         this.howManyMetas++;
         return Symbol("† " + this.howManyMetas);
@@ -70,27 +113,39 @@ class Unknown extends Value {
         return this.binding ? ("*" + this.binding.toString(verbose)) : (this.name.description!.startsWith("† ") ? "" : "? ") + this.name.description!;
     }
     bind(value: Value) {
-        if(this.binding) throw new Error(`${this.name.description} is already bound`);
-        this.binding = value;
+        if(value == this) return;
+        else if(this.binding) throw new Error(`${this.name.description} cannot be bound from ${this.binding.toString()} to ${value.toString()}`);
+        else this.binding = value;
     }
     resolve(): Value {
         if(!this.binding) return this;
-        if(this.binding instanceof Unknown) this.binding = this.binding.resolve(); // recurse
+        else if(this.binding instanceof Unknown) this.binding = this.binding.resolve(); // recurse
         return this.binding;
     }
+    // if this `Unknown` is overloaded, then it can be further narrowed every time inference happens
+    compatibleWith(other: Value) {
+        return this.addOverloads([other]).length > 0;
+    }
+    coercesTo(other: Value) {
+        return this.binding instanceof OverloadTypes ? this.compatibleWith(other) : super.coercesTo(other);
+    }
     assignableFrom(other: Value) {
-        return this.unifiesWith(other);
+        if(this == other) return true;
+        else if(this.binding instanceof OverloadTypes) return this.compatibleWith(other);
+        else if(this.binding) return this.resolve().assignableFrom(other);
+        else { this.bind(other); return true; }
     }
     assignableTo(other: Value) {
-        return this.unifiesWith(other);
+        if(this == other) return true;
+        else if(this.binding instanceof OverloadTypes) return this.compatibleWith(other);
+        else if(this.binding) return this.resolve().assignableTo(other);
+        else { this.bind(other); return true; }
     }
     unifiesWith(other: Value) {
-        if(this.binding) {
-            return this.resolve().unifiesWith(other);
-        } else {
-            this.bind(other);
-            return true;
-        }
+        if(this == other) return true;
+        else if(this.binding instanceof OverloadTypes) return this.compatibleWith(other);
+        else if(this.binding) return this.resolve().unifiesWith(other);
+        else { this.bind(other); return true; }
     }
 }
 
@@ -339,14 +394,24 @@ class Lambda extends Expression {
         return env.and(this.argument, new OpaqueValue(this.argument.description!, placeholderType));
     }
     checkExprType(env: Environment) {
-        // this is a bit tricky, we need to (do our best to) infer the input type
-        // intially, we don't know what it is
+        // initially the input is unknown, but we can try to infer it
+        // if we find that it is `OverloadTypes`, we can try to deduplicate it
         const argType = new Unknown(this.argument);
-        return new FuncType(
-            argType,
-            this.body.checkExprType(this.addPlaceholder(() => argType, env)),
-            input => this.typeForInput(input, env)
-        );
+        const bodyType = this.body.checkExprType(this.addPlaceholder(() => argType, env));
+        if(argType.binding instanceof OverloadTypes && argType.binding.overloadTypes.length) {
+            // call on each overload and return the one that works
+            // if multiple work, then return a new `OverloadTypes`
+            const overloads = argType.binding.overloadTypes.map(input => {
+                const requiredInput = input.prune();
+                return new FuncType(
+                    requiredInput,
+                    this.typeForInput(requiredInput, env),
+                    specializedInput => this.typeForInput(specializedInput, env)
+                );
+            });
+            return overloads.length == 1 ? overloads[0]! : new OverloadTypes(overloads);
+        }
+        return new FuncType(argType.prune(), bodyType, input => this.typeForInput(input, env));
     }
     typeForInput(input: Value, env: Environment) {
         // this is used to give a more specific return type based on the input type
@@ -370,28 +435,35 @@ class Call extends Expression {
         if(func instanceof Unknown) {
             const returnType = new Unknown(Unknown.nextMetavariable());
             if(func == arg) throw new Error(`Binding ${func.toString()} to itself in ${this.func.toString()} will cause an infinite loop`);
-            func.bind(new FuncType(arg, returnType));
+            func.bind(new FuncType(arg.tryGeneralize(), returnType));
             return returnType;
         } else if(func instanceof OverloadTypes) {
-            // check which overloads, if any, match this call
-            const actual = arg.prune();
-            const validOverloads = func.overloadTypes.filter(overload => {
+            const mysterious = arg instanceof Unknown && (!arg.binding || arg.binding instanceof OverloadTypes);
+            let validOverloads = func.overloadTypes.filter(overload => {
                 if(!(overload instanceof FuncType)) return false;
-                const expected = overload.argType.prune();
-                // unknowns are always valid
-                if(actual instanceof Unknown || expected instanceof Unknown) return true;
-                return arg.coercesTo(expected);
+                return mysterious || overload.argType.prune() instanceof Unknown || arg.assignableTo(overload.argType.prune());
             }) as FuncType[];
-            if(!validOverloads.length) {
+            let results: Value[];
+            if(mysterious) {
+                // we can do a bit of narrowing if this is an `Unknown`
+                const candidates = arg.addOverloads(validOverloads.map(overload => overload.argType.prune()));
+                const matches = validOverloads.flatMap(
+                    overload => candidates
+                    .map(candidate => intersectTypes(candidate, overload.argType.prune()))
+                    .filter(input => input != undefined)
+                    .map(input => overload.specialize(input))
+                );
+                results = matches;
+            } else {
+                results = validOverloads.map(overload => overload.specialize(arg));
+            }
+            if(!results.length) {
                 throw new Error(`No overload accepts ${this.argument.toString()} (${arg.toString()}), accepted types are: ${func.overloadTypes.filter(o => o instanceof FuncType).map(t => t.argType.toString()).join(", ")}`);
             }
-            const results = validOverloads.map(o => o.specialize(arg));
             // if all results are the same, un-overload, otherwise return all matches
             // and let someone else take care of the disambiguation
-            if(results.length == 1 || results.every((o) => o.assignableTo(results[0]!))) {
-                return results[0]!;
-            }
-            return new OverloadTypes(results);
+            const deduped = uniqueTypes(results);
+            return deduped.length == 1 ? deduped[0]! : new OverloadTypes(deduped);
         }
         // ... but if it's neither, that's not good
         if(!(func instanceof FuncType)) {
@@ -555,7 +627,7 @@ class Construct extends Expression {
             const myFactory = new Factory(Unknown.nextMetavariable(),{[this.cons]: this.fields});
             const check = myFactory.checkExprType(env);
             // do a bit of generalization before binding to stop the factory from being overly specific
-            check.constructors = {[this.cons]: this.fields.map(field => field.checkExprType(env).tryNormalize().tryGeneralize())};
+            check.constructors[this.cons] = this.fields.map(field => field.checkExprType(env).tryNormalize().tryGeneralize());
             signature.bind(check);
             return new Constructor(check, this.cons);
         }
@@ -571,7 +643,7 @@ class Construct extends Expression {
         expected.forEach((ex, i) => {
             // we need to do another signature to instance conversion
             // because it may have been missed earlier
-            const e = ex.prune().tryNormalize(), a = actual[i]!;
+            const e = ex.prune().tryNormalize(), a = actual[i]!.prune();
             // what if `a` is `Unknown`? then it's a lot like calling a function with an unknown argument and known expected type
             // simply bind it to the expected type
             if(a instanceof Unknown) {
@@ -706,6 +778,14 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
     // we already have `unifiesWith` to deal with any `Unknown`s that might be in the way
     if(source instanceof Unknown) return source.unifiesWith(target);
     if(target instanceof Unknown) return target.unifiesWith(source);
+    if(target instanceof OverloadTypes && required instanceof Unknown) {
+        // super special exception: `OverloadTypes` inside an `Unknown`
+        const validOverloads = target.overloadTypes.filter(overload => structurallyAssignable(source, overload, seen));
+        if(validOverloads.length) {
+            required.binding = (validOverloads.length == 1 ? validOverloads[0]! : new OverloadTypes(validOverloads));
+            return true;
+        }
+    }
     // this table describes ALL the ways that `Constructor`, `Specification`, `Signature`, and `Blueprint`
     // can match up with each other
     if(source instanceof Constructor) {
@@ -885,11 +965,12 @@ class Pattern extends Expression {
                 throw new Error(`Non-exhaustive match: missing ${cons.description}`);
             }
         }
-        // else, type-check all branches
-        const results = myCases.map(arm => {
+        // type-check all branches
+        const branchResults = myCases.map(arm => {
             // for each branch, we know what the type of the match expression is whatever the case is
             // how we deal with that depends on what the expression is to begin with
-            // for a `Specification`, we want to create a `Constructor` of the appropriate type
+            // for a `Specification`, we want to create a `Constructor` of the appropriate type,
+            // for a `Constructor` we make a specialized `Constructor`, etc...
             const narrowedType = type instanceof Specification ? new Constructor(type.getSignature(), arm)
                 : type instanceof Constructor ? new Constructor(type.signature, arm)
                 : blueprint ? blueprint.pickConstructor(arm)
@@ -901,9 +982,11 @@ class Pattern extends Expression {
             : env;
             return this.cases[arm]!.checkExprType(newEnv);
         });
+        // if we already know what the constructor is, we can infer the result more precisely
+        const results = type instanceof Constructor ? [branchResults[myCases.indexOf(type.cons)]!] : branchResults;
         // generalize the result types as necessary
         let resultType = results[0]!;
-        results.slice(1).forEach((bodyType, i) => {
+        results.slice(1).forEach((bodyType) => {
             // this is going to be pretty similar to `Constructor.checkExprType`
             const actual = bodyType.prune(), expected = resultType.prune();
             if(actual instanceof Unknown) {
@@ -920,11 +1003,9 @@ class Pattern extends Expression {
                 if(bodyType.coercesTo(generalized)) {
                     resultType = generalized;
                 } else if(resultType instanceof OverloadTypes) {
-                    // if there are already multiple overloads, but *none of them work*
-                    // then add a new overload
-                    if(!resultType.overloadTypes.some(o => bodyType.coercesTo(o))) {
-                        resultType.overloadTypes.push(bodyType);
-                    }
+                    // if there are already multiple overloads, only add a new one
+                    // if it doesn't collide with any existing ones
+                    resultType.overloadTypes = uniqueTypes([...resultType.overloadTypes, bodyType]);
                 } else {
                     resultType = new OverloadTypes([resultType, bodyType]);
                 }
@@ -1245,6 +1326,7 @@ class Overloads extends Value {
         const newEnv = func.context.and(func.lambda.argument, arg);
         return func.lambda.body.evalExpr(newEnv);*/
         // so we'll basically do that but on every candidate
+        if(!this.overloads.length) throw new Error("No overloads to evaluate");
         const valid = this.overloads.flatMap(overload => {
             const o = overload.tryUnwrap();
             if(!(o instanceof Func)) return [];
@@ -1252,6 +1334,9 @@ class Overloads extends Value {
             const newEnv = o.context.and(o.lambda.argument, arg);
             return [o.lambda.body.evalExpr(newEnv)];
         });
+        if(!valid.length) {
+            throw new Error(`No runtime overload accepts an argument of type ${arg.getType().toString()}`);
+        }
         return (valid.length == 1 || valid.every((o) => o.assignableTo(valid[0]!))) ? valid[0]! : new Overloads(valid);
     }
 }
@@ -1265,7 +1350,7 @@ class InvokeAuto extends Expression {
         const variables = Reflect.ownKeys(env.all()) as symbol[];
         const instances = [...new Set(variables.flatMap(v => {
             const value = env.get(v).getType().prune();
-            return value instanceof TCConstructor && value.tcSpec.factory == tc.inst.factory ? [value] : [];
+            return value instanceof TCConstructor && value.tcSpec.factory == tc.inst.factory && value.tcSignature.requirements[this.method] != undefined ? [value] : [];
         }))];
         if(!instances.length) throw new Error(`Didn't find any instances for ${tc.id.description}.${this.method.description} in ${env.toString()}`); 
         // get the method type! return all overloads if there are multiple
@@ -1345,7 +1430,7 @@ const onMe = new Let(
     ),
     new Identifier(Symbol.for("I'm going to loop myself!"))
 );
-onMe/*.debug()*/; / Maximum call stack size exceeded /
+onMe.debug(); / λ : ? x → † 2 /; // returns an `Unknown` because the result type cannot be determined
 
 // try making some booleans
 const bool = new Factory(Symbol.for("Bool"), ({[Symbol.for("true")]: [], [Symbol.for("false")]: []}));
@@ -1364,7 +1449,7 @@ falseHeld.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ mk : Δ BoolHolder /
 const hold = new Lambda(Symbol.for("b"), new Construct(
     boolHolder, Symbol.for("mk"), [new Identifier(Symbol.for("b"))]
 ));
-hold.debug(); / λ : *Δ Bool → Ξ mk : Δ BoolHolder /
+hold.debug(); / λ : Δ Bool → Ξ mk : Δ BoolHolder /
 
 // classes are first-class objects now! check this one out:
 const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
@@ -1373,7 +1458,7 @@ const callMkTrueOnIt = new Lambda(Symbol.for("it"), new Construct(
     [_true]
 ));
 // this works, and automagically infers the needed type (the number here is just an arbitrary ID)
-callMkTrueOnIt.debug(); / λ : *Γ † 4 (mk<Ξ true : Δ Bool>) → Ξ mk : Δ † 4 /
+callMkTrueOnIt.debug(); / λ : Γ † 4 (mk<Ξ true : Δ Bool>) → Ξ mk : Δ † 4 /
 new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ mk : Δ BoolHolder /
 
 // how 'bout another type? here's a few `Maybe`s for ya, straight out of Haskell
@@ -1426,7 +1511,7 @@ const not = new Lambda(Symbol.for("b"), new Pattern(new Identifier(Symbol.for("b
     [Symbol.for("true")]: _false,
     [Symbol.for("false")]: _true
 }));
-not.debug(); / λ : *β (true<?>, false<?>) → Δ Bool /
+not.debug(); / λ : β (true<?>, false<?>) → Δ Bool /
 const flipIt = new Call(not, _true);
 flipIt.debug(); / Θ : Ξ false : Δ Bool /
 
@@ -1435,7 +1520,7 @@ const numberOrZero = new Lambda(Symbol.for("n"), new Pattern(new Identifier(Symb
     [Symbol.for("nothing")]: _0,
     [Symbol.for("just")]: new Destructure(new Identifier(Symbol.for("n")), [Symbol.for("x")], new Identifier(Symbol.for("x")))
 }));
-numberOrZero.debug(); / λ : *β (nothing<?>, just<*Δ Nat>) → Δ Nat /
+numberOrZero.debug(); / λ : β (nothing<?>, just<*Δ Nat>) → Δ Nat /
 const nothin = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("nothing"), []));
 nothin.debug(); / Θ : Ξ zero : Δ Nat /
 const justOne = new Call(numberOrZero, new Construct(anotherMaybe, Symbol.for("just"), [_1]));
@@ -1456,7 +1541,7 @@ const isItEven = new Let(Symbol.for("is it even?"), new Lambda(Symbol.for("num")
         })
     )
 })), new Identifier(Symbol.for("is it even?")));
-isItEven.debug(); / λ : *β (zero<?>, succ<*β (zero<?>, succ<…>)>) → Δ Bool /
+isItEven.debug(); / λ : β (zero<?>, succ<*β (zero<?>, succ<…>)>) → Δ Bool /
 const is1Even = new Call(isItEven, _1);
 is1Even.debug(); / Θ : Ξ false : Δ Bool /
 const is2Even = new Call(isItEven, _2);
@@ -1546,6 +1631,7 @@ const natEquals = new Implement(eq, nat, {
 natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Eq /
 // testing automatic typeclass resolution
 const twoEnv = [[Symbol.for("beq"), boolEquals], [Symbol.for("neq"), natEquals]] as DebugBindings;
+new InvokeAuto(eq, Symbol.for("equals")).debug(twoEnv); / 2 overloads (λ » Δ Bool → Δ Bool → Δ Bool, λ » Δ Nat → Δ Nat → Δ Bool) /
 new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debug(twoEnv); / Θ : Ξ false : Δ Bool /
 new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _2), _2).debug(twoEnv); / Θ : Ξ true : Δ Bool /
 // when there are multiple possible overloads but they all return the same type
@@ -1556,9 +1642,9 @@ new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), _true), _false).debu
 const equate = new Lambda(Symbol.for("x"), new Lambda(Symbol.for("y"),
     new Call(new Call(new InvokeAuto(eq, Symbol.for("equals")), new Identifier(Symbol.for("x"))), new Identifier(Symbol.for("y")))
 ));
-equate.debug(twoEnv); / λ : ? x → ? y → Δ Bool /
+equate.debug(twoEnv); / λ : 2 overloads (Δ Bool → Δ Bool → Δ Bool, Δ Nat → Δ Nat → Δ Bool) /
 const doesItEqual1 = new Call(equate, _1);
-doesItEqual1.debug(twoEnv); / λ : *Δ Nat → Δ Bool /
+doesItEqual1.debug(twoEnv); / λ : Δ Nat → Δ Bool /
 const yesItDoes = new Call(doesItEqual1, _1);
 yesItDoes.debug(twoEnv); / Θ : Ξ true : Δ Bool /
 
@@ -1567,4 +1653,4 @@ const zeroOrTrue = new Lambda(Symbol.for("num"), new Pattern(new Identifier(Symb
     [Symbol.for("zero")]: _0,
     [Symbol.for("succ")]: _true
 }));
-zeroOrTrue.debug(); / λ : *β (zero<?>, succ<?>) → 2 overloads (Ξ zero : Δ Nat, Ξ true : Δ Bool) /
+zeroOrTrue.debug(); / λ : β (zero<?>, succ<?>) → 2 overloads (Ξ zero : Δ Nat, Ξ true : Δ Bool) /
