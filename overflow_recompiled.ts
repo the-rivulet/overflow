@@ -621,7 +621,7 @@ class Obj extends Value {
 }
 class Construct extends Expression {
     constructor(public cls: Expression, public cons: symbol, public fields: Record<symbol, Expression>) { super(); }
-    toString() { return `ζ (${this.cls.toString()}).${this.cons.description}`; }
+    toString() { return `ζ (${this.cls.toString()}).${this.cons.description} (${mapEach(this.fields, (f, x) => x.description + "=" + f.toString()).join(", ")})`; }
     checkExprType(env: Environment) {
         // `Construct` evaluates to `Obj`, meaning that its type should be `Class`...
         // it's potentially dangerous to simply evaluate `this.cls`, though.
@@ -1379,37 +1379,49 @@ class InvokeAuto extends Expression {
 // we're so close to starting to make propositions!!
 // however, a lot of propositions involve expressions... but in their TYPE!!
 // that means expressions need to be types now I guess
-class HeldExprTypeData extends Data {
-    constructor(public expression: Expression, public context: Environment) { super(); }
-    toString() { return `held ${this.expression.toString()}`; }
+class QuotedTypeData extends Data {
+    constructor(public innerType: Value) { super(); }
+    toString() { return `{${this.innerType.toString()}}`; }
 }
-class HeldExprType extends Value {
-    constructor(public expression: Expression, public context: Environment, public inferredType: Value) {
-        super(new HeldExprTypeData(expression, context));
-    }
+class QuotedType extends Value {
+    constructor(public innerType: Value) { super(new QuotedTypeData(innerType)); }
+    assignableTo(other: Value) { return other instanceof QuotedType && this.innerType.coercesTo(other.innerType); }
 }
-// a type that holds an expression
-class ExpressionHolderData extends Data {
-    constructor(public expr: Expression, public context: Environment) { super(); }
-    toString() { return `[${this.expr.toString()}]`; }
+class QuotedValueData extends Data {
+    constructor(public expression: Expression, public context: Environment, public innerType: Value) { super(); }
+    toString() { return `"${this.expression.toString()}"`; }
 }
-class ExpressionHolder extends Value {
-    constructor(public expression: Expression, public context: Environment, public inferredType: Value) {
-        super(new ExpressionHolderData(expression, context), () => new HeldExprType(expression, context, inferredType));
+class QuotedValue extends Value {
+    constructor(public expression: Expression, public context: Environment, public innerType: Value) {
+        super(new QuotedValueData(expression, context, innerType), () => new QuotedType(innerType));
     }
 }
 // a literal expression that we're holding without evaluating it
 // this allows expressions themselves to be used as types... woah...
-// TODO: find a good way to compare these
 class Quote extends Expression {
     constructor(public expression: Expression) { super(); }
-    toString() { return `&(${this.expression.toString()})`; }
+    toString() { return `"${this.expression.toString()}"`; }
     capture(env: Environment) {
         const inferredType = this.expression.checkExprType(env);
-        return new ExpressionHolder(this.expression, env, inferredType);
+        return new QuotedValue(this.expression, env, inferredType);
     }
     checkExprType(env: Environment) { return this.capture(env).getType(); }
     evalExpr(env: Environment) { return this.capture(env); }
+}
+// opposite of `Quote`.
+class Evaluate extends Expression {
+    constructor(public quote: Expression) { super(); }
+    toString() { return `eval(${this.quote.toString()})`; }
+    checkExprType(env: Environment) {
+        const code = this.quote.checkExprType(env).prune().tryUnwrap();
+        if(!(code instanceof QuotedType)) throw new Error(`${this.quote.toString()} is not quoted code, it is: ${code.toString()}`);
+        return code.innerType;
+    }
+    evalExpr(env: Environment) {
+        const code = this.quote.evalExpr(env).tryUnwrap();
+        if(!(code instanceof QuotedValue)) throw new Error(`${this.quote.toString()} did not evaluate to a quoted value`);
+        return code.expression.evalExpr(code.context);
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////////////
@@ -1481,9 +1493,9 @@ _false.debug(); / Θ : Ξ false : Δ Bool /
 
 // and what about a class to hold a bool?
 const boolHolder = new Factory(("BoolHolder"), ({[S("mk")]: {[S("held")]: bool}}));
-boolHolder.debug(); / Λ : Γ BoolHolder (mk<Γ Bool (true, false)>) /
+boolHolder.debug(); / Λ : Γ BoolHolder (mk<held=Γ Bool (true, false)>) /
 const falseHeld = new Construct(boolHolder, S("mk"), {[S("held")]: bool});
-falseHeld.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ mk : Δ BoolHolder /
+falseHeld.debug(); / Θ <held=Θ : Ξ false : Δ Bool> : Ξ mk : Δ BoolHolder /
 // let's make a function that encloses bools
 const hold = new Lambda(S("b"), new Construct(
     boolHolder, S("mk"), {[S("held")]: new Identifier(S("b"))}
@@ -1497,7 +1509,7 @@ const callMkTrueOnIt = new Lambda(S("it"), new Construct(
     {[S("held")]: _true}
 ));
 // this works, and automagically infers the needed type (the number here is just an arbitrary ID)
-callMkTrueOnIt.debug(); / λ : Γ † 4 (mk<Ξ true : Δ Bool>) → Ξ mk : Δ † 4 /
+callMkTrueOnIt.debug(); / λ : Γ † 4 (mk<held=Ξ true : Δ Bool>) → Ξ mk : Δ † 4 /
 new Call(callMkTrueOnIt, boolHolder).debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ mk : Δ BoolHolder /
 
 // how 'bout another type? here's a few `Maybe`s for ya, straight out of Haskell
@@ -1508,9 +1520,9 @@ const maybe = new Lambda(S("T"), new Factory(
         [S("just")]: {[S("item")]: new Identifier(S("T"))}
     }
 ));
-maybe.debug(); / λ : ? x → Γ Maybe (nothing, just<? x>) /
+maybe.debug(); / λ : ? x → Γ Maybe (nothing, just<item=? x>) /
 const callMeMaybe = new Construct(new Call(maybe, bool), S("just"), {[S("item")]: _true});
-callMeMaybe.debug(); / Θ <Θ : Ξ true : Δ Bool> : Ξ just : Δ Maybe /
+callMeMaybe.debug(); / Θ <item=Θ : Ξ true : Δ Bool> : Ξ just : Δ Maybe /
 // it works! but it's kind of annoying to pass a parameter like that...
 // what if I'm lazy and don't want to add another `Call` every time I want to make a `Maybe`?
 // future rivu update: this test looks a little out of place now because the way I previously created it
@@ -1519,11 +1531,11 @@ const anotherMaybe = new GenericClass(S("anotherMaybe"), [S("T")], ({
     [S("nothing")]: {},
     [S("just")]: {[S("item")]: new Identifier(S("T"))}
 }));
-anotherMaybe.debug(); / Λ : Γ AnotherMaybe (nothing, just<? T>) /
+anotherMaybe.debug(); / Λ : Γ AnotherMaybe (nothing, just<item=? T>) /
 const callMeAgain = new Construct(anotherMaybe, S("just"), {[S("item")]: _false});
-callMeAgain.debug(); / Θ <Θ : Ξ false : Δ Bool> : Ξ just : Δ AnotherMaybe /; // tada! `anotherMaybe` infers the type!
+callMeAgain.debug(); / Θ <item=Θ : Ξ false : Δ Bool> : Ξ just : Δ AnotherMaybe /; // tada! `anotherMaybe` infers the type!
 const callOneMoTime = new Construct(anotherMaybe, S("just"), {[S("item")]: lambdaTest});
-callOneMoTime.debug(); / Θ <λ : ? x → ? x> : Ξ just : Δ AnotherMaybe /; // it automatically works!
+callOneMoTime.debug(); / Θ <item=λ : ? x → ? x> : Ξ just : Δ AnotherMaybe /; // it automatically works!
 
 // just for fun, what about a loopy type?
 const nat = new Let(S("nat"), new Factory(
@@ -1532,17 +1544,17 @@ const nat = new Let(S("nat"), new Factory(
         [S("succ")]: {[S("pred")]: new Identifier(S("nat"))}
     }
 ), new Identifier(S("nat")));
-nat.debug(); / Λ : Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) /
+nat.debug(); / Λ : Γ Nat (zero, succ<pred=*Γ Nat (zero, succ<…>)>) /
 const _0 = new Construct(nat, S("zero"), {});
 _0.debug(); / Θ : Ξ zero : Δ Nat /
 const _1 = new Construct(nat, S("succ"), {[S("pred")]: _0});
-_1.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
+_1.debug(); / Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
 const _2 = new Construct(nat, S("succ"), {[S("pred")]: _1});
-_2.debug(); / Θ <Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat> : Ξ succ : Δ Nat /
+_2.debug(); / Θ <pred=Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat> : Ξ succ : Δ Nat /
 
 // let's try getting some fields!
 const basicClass = new Construct(boolHolder, S("mk"), {[S("held")]: _true});
-basicClass.debug();
+basicClass.debug(); / Θ <held=Θ : Ξ true : Δ Bool> : Ξ mk : Δ BoolHolder /
 const soTrue = new Destructure(basicClass, {}, new Identifier(S("held")));
 soTrue.debug(); / Θ : Ξ true : Δ Bool /
 const not = new Lambda(S("b"), new Pattern(new Identifier(S("b")), undefined, {
@@ -1558,11 +1570,11 @@ const numberOrZero = new Lambda(S("n"), new Pattern(new Identifier(S("n")), unde
     [S("nothing")]: _0,
     [S("just")]: new Destructure(new Identifier(S("n")), {[S("item")]: S("item")}, new Identifier(S("item")))
 }));
-numberOrZero.debug(); / λ : β (nothing<?>, just<*Δ Nat>) → Δ Nat /
+numberOrZero.debug(); / λ : β (nothing<?>, just<item=*Δ Nat>) → Δ Nat /
 const nothin = new Call(numberOrZero, new Construct(anotherMaybe, S("nothing"), {}));
 nothin.debug(); / Θ : Ξ zero : Δ Nat /
 const justOne = new Call(numberOrZero, new Construct(anotherMaybe, S("just"), {[S("item")]: _1}));
-justOne.debug(); / Θ <Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
+justOne.debug(); / Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
 
 // the most complex function I've written yet.
 const isItEven = new Let(S("is it even?"), new Lambda(S("num"), new Pattern(new Identifier(S("num")), undefined, {
@@ -1579,7 +1591,7 @@ const isItEven = new Let(S("is it even?"), new Lambda(S("num"), new Pattern(new 
         })
     )
 })), new Identifier(S("is it even?")));
-isItEven.debug(); / λ : β (zero<?>, succ<*β (zero<?>, succ<…>)>) → Δ Bool /
+isItEven.debug(); / λ : β (zero<?>, succ<pred=*β (zero<?>, succ<…>)>) → Δ Bool /
 const is1Even = new Call(isItEven, _1);
 is1Even.debug(); / Θ : Ξ false : Δ Bool /
 const is2Even = new Call(isItEven, _2);
@@ -1590,19 +1602,19 @@ const list = new GenericClass(S("list"), [S("T")], ({
     [S("nil")]: {},
     [S("cons")]: {[S("head")]: new Identifier(S("T")), [S("tail")]: new Identifier(S("list"))}
 }));
-list.debug(); / Λ : Γ List (nil, cons<? T, *Γ List (nil, cons<…>)>) /
+list.debug(); / Λ : Γ List (nil, cons<head=? T, tail=*Γ List (nil, cons<…>)>) /
 const someBools = new Construct(list, S("cons"), {
     [S("head")]: _false, [S("tail")]: new Construct(list, S("cons"), {
         [S("head")]: _true, [S("tail")]: new Construct(list, S("nil"), {})
 })
 });
-someBools.debug(); / Θ <Θ : Ξ false : Δ Bool, Θ <Θ : Ξ true : Δ Bool, Θ : Ξ nil : Δ List> : Ξ cons : Δ List> : Ξ cons : Δ List /
+someBools.debug(); / Θ <head=Θ : Ξ false : Δ Bool, tail=Θ <head=Θ : Ξ true : Δ Bool, tail=Θ : Ξ nil : Δ List> : Ξ cons : Δ List> : Ξ cons : Δ List /
 const aFewNats = new Construct(list, S("cons"), {
     [S("head")]: _2, [S("tail")]: new Construct(list, S("cons"), {
         [S("head")]: _1, [S("tail")]: new Construct(list, S("nil"), {})
     })
 });
-aFewNats.debug(); / extremely long because there are no special formatting rules for these types /
+aFewNats.debug(); / Θ <head=Θ <pred=Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat> : Ξ succ : Δ Nat, tail=Θ <head=Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat, tail=Θ : Ξ nil : Δ List> : Ξ cons : Δ List> : Ξ cons : Δ List /
 
 // ok, typeclass time!
 const coolness = new TypeclassFactory("Coolness", undefined, {[S("cool")]: bool});
@@ -1610,7 +1622,7 @@ coolness.debug(); / Ը : Ր Coolness (cool<Γ Bool (true, false)>) /
 const boolIsCool = new Implement(coolness, bool, {[S("cool")]: _true});
 boolIsCool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Bool (true, false) : Թ Coolness /
 const natIsUncool = new Implement(coolness, nat, {[S("cool")]: _false});
-natIsUncool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Coolness /
+natIsUncool.debug(); / չ (cool<Θ » Δ Bool>) : impl for Γ Nat (zero, succ<pred=*Γ Nat (zero, succ<…>)>) : Թ Coolness /
 
 // let's also do a more complicated one
 const same = new TypeclassFactory("Same", S("me"), {
@@ -1653,7 +1665,7 @@ const natEquals = new Implement(same, nat, {
         })
     ))
 });
-natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for Γ Nat (zero, succ<*Γ Nat (zero, succ<…>)>) : Թ Same /
+natEquals.debug(); / չ (equals<λ » Δ Nat → Δ Nat → Δ Bool>) : impl for Γ Nat (zero, succ<pred=*Γ Nat (zero, succ<…>)>) : Թ Same /
 // testing automatic typeclass resolution
 const twoEnv = [[S("beq"), boolEquals], [S("neq"), natEquals]] as DebugBindings;
 new InvokeAuto(same, S("equals")).debug(twoEnv); / 2 overloads (λ » Δ Bool → Δ Bool → Δ Bool, λ » Δ Nat → Δ Nat → Δ Bool) /
@@ -1679,3 +1691,9 @@ const zeroOrTrue = new Lambda(S("num"), new Pattern(new Identifier(S("num")), un
     [S("succ")]: _true
 }));
 zeroOrTrue.debug(); / λ : β (zero<?>, succ<?>) → 2 overloads (Ξ zero : Δ Nat, Ξ true : Δ Bool) /
+
+// testing out quotes
+const __1 = new Quote(_1);
+__1.debug(); / "ζ (nat = Ψ Nat; ι nat).succ (pred=ζ (nat = Ψ Nat; ι nat).zero ())" : [Ξ succ : Δ Nat] /
+new Evaluate(__1).debug(); / Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
+// trying to quote something that isn't defined will give an error
