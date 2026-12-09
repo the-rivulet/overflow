@@ -196,6 +196,7 @@ class TypeDeclaration extends Value {
 
 class UnitType extends Value {
     constructor() { super(new Mystery("unit")); }
+    assignableTo(other: Value) { return other instanceof UnitType; }
 }
 
 // anything that can be evaluated to get a value
@@ -221,7 +222,7 @@ abstract class Expression {
             expr.checkExprType(env).toString(); // check its type to make sure it's valid
             console.log(expr.evalExpr(env).toString());
         } catch(e) {
-            if(e instanceof Error) console.warn(e.message);
+            if(e instanceof Error) console.warn(e.stack);
             else throw e;
         }
     }
@@ -510,25 +511,30 @@ class Call extends Expression {
 // instead, it is `Signature`, which is like an intermediary that just holds all the constructors
 // and the fields that each one wants.
 // the type of `Signature` on the other hand...
+interface SomeConstructorInfo {
+    parameters: Record<symbol, Expression>;
+    resultIndex?: Expression;
+}
+function fillIndex(sci: SomeConstructorInfo): ConstructorInfo { return {parameters: sci.parameters, resultIndex: sci.resultIndex ?? new Literal(new UnitType())}; }
 interface ConstructorInfo {
     parameters: Record<symbol, Expression>;
-    index?: Expression;
+    resultIndex: Expression;
 }
 interface ResolvedConstructorInfo {
     parameters: Record<symbol, Value>;
-    index?: Value;
+    resultIndex: QuotedValue;
 }
 
 class SignatureData extends Data {
     // here, the `Value`s are types.
-    constructor(public id: string, public constructors: Record<symbol, ResolvedConstructorInfo>, public index: Value) { super(); }
+    constructor(public id: string, public constructors: Record<symbol, ResolvedConstructorInfo>, public indexType: Value) { super(); }
     toString(verbose: boolean) {
         const myKeys = Reflect.ownKeys(this.constructors) as symbol[];
         if(verbose) {
             // make the inner items non-verbose
-            return `Γ ${this.id} (${myKeys.map(x => `${x.description}${size(this.constructors[x] || {}) ? `<${mapEach(this.constructors[x]!.parameters, (y, k) => k.description + "=" + y.toString(false)).join(", ")}>` : ""}`).join(", ")})`;
+            return `Γ ${this.id} (${myKeys.map(x => `${x.description}${size(this.constructors[x]!.parameters) ? `<${mapEach(this.constructors[x]!.parameters, (y, k) => k.description + "=" + y.toString(false)).join(", ")}>` : ""}${this.constructors[x]!.resultIndex.myType.assignableTo(new UnitType()) ? "" : `[${this.constructors[x]!.resultIndex.data.toString(false)}]`}`).join(", ")}${this.indexType.assignableTo(new UnitType()) ? "" : ` [${this.indexType.toString(false)}`})`;
         } else {
-            return `Γ ${this.id} (${myKeys.map(x => `${x.description}${size(this.constructors[x] || {}) ? `<…>` : ""}`).join(", ")})`;
+            return `Γ ${this.id} (${myKeys.map(x => `${x.description}${size(this.constructors[x]!.parameters) ? `<…>` : ""}${this.constructors[x]!.resultIndex.myType.assignableTo(new UnitType()) ? "" : "[…]"}`).join(", ")})`;
         }
     }
 }
@@ -538,21 +544,21 @@ class Signature extends Value {
     // classes, on the other hand, have a symbol and several input types instead of just one input type
     // and a class doesn't have an expression for the body, either... in fact there are no expressions involved anywhere
     // so, no `specialize`.
-    constructor(public id: string, public constructors: Record<symbol, ResolvedConstructorInfo>, public index: Value, public inst: Specification) { super(new SignatureData(id, constructors, index)); }
+    constructor(public id: string, public constructors: Record<symbol, ResolvedConstructorInfo>, public indexType: Value, public inst: Specification) { super(new SignatureData(id, constructors, indexType)); }
     assignableTo(other: Value) {
         return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
 }
 // these next two are very analogous to `FuncData` and `Func`
 class ClassData extends Data {
-    constructor(public id: string, public constructors: Record<symbol, ConstructorInfo>, public index: Expression, public context: Environment) { super(); }
+    constructor(public id: string, public constructors: Record<symbol, ConstructorInfo>, public indexType: Expression, public context: Environment) { super(); }
     toString() { return "Λ"; }
 }
 class Class extends Value {
     // this caches its type for the same reason as `Func`
     private cache?: Value;
     constructor(public factory: Factory, public context: Environment) {
-        super(new ClassData(factory.id, factory.constructors, factory.index, context), () => {
+        super(new ClassData(factory.id, factory.constructors, factory.indexType, context), () => {
             if(!this.cache) this.cache = factory.checkExprType(context);
             return this.cache;
         });
@@ -576,19 +582,33 @@ class Specification extends Value {
 class Factory extends Expression {
     // `constructors` stores all the ways to construct this type
     // `index` stores the type of the extra data (if any) that this class stores
-    constructor(public id: string, public constructors: Record<symbol, ConstructorInfo>, public index: Expression = new Literal(new UnitType())) { super(); }
+    constructors: Record<symbol, ConstructorInfo>;
+    constructor(public id: string, constructors: Record<symbol, SomeConstructorInfo>, public indexType: Expression = new Literal(new UnitType())) {
+        super();
+        this.constructors = withEach(constructors, fillIndex);
+    }
     toString() { return "Ψ " + this.id; }
     checkExprType(env: Environment) {
-        // as discussed above, a `Factory`'s type is its `Signature`
-        // but how to get a `Signature`, you ask? well we need to turn those `Expression`s into `Value`s
-        const ctor = this.constructors;
-        const myKeys = Reflect.ownKeys(ctor) as symbol[];
+        // this `indexType` here is (or at least should be) the common type of ALL the constructors' fields
+        const indexType = this.indexType.checkExprType(env);
         const constructors: Record<symbol, ResolvedConstructorInfo> = {};
-        for(const key of myKeys) {
-            constructors[key] = {parameters: withEach(ctor[key]!.parameters, expr => expr.checkExprType(env)), index: (ctor[key]!.index ?? new Literal(new UnitType())).checkExprType(env)};
+        for(const key of Reflect.ownKeys(this.constructors) as symbol[]) {
+            const declaration = this.constructors[key]!;
+            // put the defined parameters into a `new Environment` so that the index type can look at them
+            const fieldEnv = new Environment(env, {});
+            const parameters: Record<symbol, Value> = {};
+            for(const field of Reflect.ownKeys(declaration.parameters) as symbol[]) {
+                const fieldType = declaration.parameters[field]!.checkExprType(fieldEnv);
+                parameters[field] = fieldType;
+                fieldEnv.bindings[field] = new OpaqueValue(field.description!, () => fieldType);
+            }
+            const resultIndexType = declaration.resultIndex ? declaration.resultIndex.checkExprType(fieldEnv) : new UnitType();
+            if(!resultIndexType.coercesTo(indexType)) {
+                throw new Error(`Invalid result index for ${this.id}.${key.description}: expected ${indexType.toString()} but got ${resultIndexType.toString()}`);
+            }
+            constructors[key] = {parameters, resultIndex: new QuotedValue(declaration.resultIndex, fieldEnv)};
         }
-        const data = this.index.checkExprType(env);
-        const s = new Signature(this.id, constructors, data, new Specification(this, () => s));
+        const s = new Signature(this.id, constructors, indexType, new Specification(this, () => s));
         return s;
     }
     evalExpr(env: Environment) {
@@ -600,16 +620,18 @@ class Factory extends Expression {
 // oh wait. we have to construct them! let's do that.
 // first, we need a type to describe an object created with a particular constructor
 class ConsData extends Data {
-    constructor(public signature: Signature, public cons: symbol) { super(); }
+    constructor(public signature: Signature, public cons: symbol, public resultIndex: QuotedValue) { super(); }
     toString() { return "Ξ " + this.cons.description!; }
 }
 class Constructor extends Value {
-    constructor(public signature: Signature, public cons: symbol) { super(new ConsData(signature, cons), () => this.spec); }
+    constructor(public signature: Signature, public cons: symbol, public resultIndex: QuotedValue) {
+        super(new ConsData(signature, cons, resultIndex), () => this.spec);
+    }
     get spec() { return this.signature.inst; } // a handy helper
     assignableTo(other: Value) {
         return structurallyAssignable(this, other); // this is part of the United Class Federation, see below
     }
-    fields() {
+    get fields() {
         return this.spec.factory.constructors[this.cons]!;
     }
 }
@@ -618,20 +640,20 @@ class Constructor extends Value {
 class ObjData extends Data {
     // an object's data consists of the class that was used to construct it, the constructor that was used,
     // and all of the fields
-    constructor(public cls: Class, public cons: symbol, public fields: Record<symbol, Value>) { super(); }
-    toString() { return `Θ${size(this.fields) ? ` <${mapEach(this.fields, (x, k) => k.description + "=" + x.toString(false)).join(", ")}>` : ""}`; }
+    constructor(public cls: Class, public cons: symbol, public fields: Record<symbol, Value>, public index: QuotedValue) { super(); }
+    toString() { return `Θ${size(this.fields) ? ` <${mapEach(this.fields, (x, k) => k.description + "=" + x.toString(false)).join(", ")}>` : ""}${this.index.myType.assignableTo(new UnitType()) ? "" : ` [${this.index.data.toString(false)}]`}`; }
 }
 class Obj extends Value {
     // an object, like true or 1 or (3.0, 4.0) or something else
     // the type of an `Obj` is the `Class` used to construct it.
     // the hierarchy: value -> `Obj` -> `Constructor` -> `Class` -> `Signature` -> `Type`
-    constructor(public cls: Class, public cons: symbol, public fields: Record<symbol, Value>) {
-        super(new ObjData(cls, cons, fields), () => {
+    constructor(public cls: Class, public cons: symbol, public fields: Record<symbol, Value>, public index: QuotedValue) {
+        super(new ObjData(cls, cons, fields, index), () => {
             const signature = cls.getType();
             if(!(signature instanceof Signature)) {
                 throw new Error("Object's class does not have a valid signature");
             }
-            return new Constructor(signature, cons);
+            return new Constructor(signature, cons, index);
         });
     }
 }
@@ -645,17 +667,23 @@ class Construct extends Expression {
         const signature = this.cls.checkExprType(env);
         // before just returning it, though, make sure that it's ok
         if(signature instanceof Unknown) {
-            // this situation is similar to calling an unknown value
-            // in that case, we knew that the unknown value was a function that could take the argument
-            // in this case, it's similar... we know that `this.cls` is a `Factory`
-            // we don't know how many constructors it has, but let's just assume it only has the one
-            // create a dummy factory
-            const myFactory = new Factory(Unknown.nextMetavariable().description!, {[this.cons]: {parameters: this.fields, index: new Literal(new UnitType())}});
+            // the index type also becomes Unknown
+            const unknownIndexType = new Unknown(Unknown.nextMetavariable());
+            const unknownIndexExpr = new OpaqueExpr("unknown result index", unknownIndexType);
+            const myFactory = new Factory(
+                Unknown.nextMetavariable().description!,
+                {[this.cons]: {parameters: this.fields, resultIndex: unknownIndexExpr}},
+                new Literal(unknownIndexType)
+            );
             const check = myFactory.checkExprType(env);
-            // do a bit of generalization before binding to stop the factory from being overly specific
-            check.constructors[this.cons] = {parameters: withEach(this.fields, field => field.checkExprType(env).tryNormalize().tryGeneralize()), index: new UnitType()};
+            // generalize the field types so the inferred class is not overly specific
+            check.constructors[this.cons]!.parameters = withEach(
+                this.fields,
+                field => field.checkExprType(env).tryNormalize().tryGeneralize()
+            );
+            const resultIndex = check.constructors[this.cons]!.resultIndex;
             signature.bind(check);
-            return new Constructor(check, this.cons);
+            return new Constructor(check, this.cons, resultIndex);
         }
         if(!(signature instanceof Signature)) throw new Error(`${this.cls.toString()} doesn't have a class signature`);
         // using the signature, we can check the constructor to see if it's ok
@@ -676,7 +704,6 @@ class Construct extends Expression {
                 a.bind(e);
                 return; // no issues here
             }
-            // or... what if the OTHER one is an unknown?!
             if(e instanceof Unknown) {
                 // special override: prefer inferring an object's class
                 // (e.g. pass in false -> infer bool instead of false)
@@ -685,13 +712,27 @@ class Construct extends Expression {
             }
             if(!a.coercesTo(e)) throw new Error(`Wrong type for ${signature.id}.${this.cons.description}.${i.description}: expected ${e.toString()} but got ${a.toString()}`);
         });
-        return new Constructor(signature, this.cons);
+        // bind the index...
+        const declaration = signature.constructors[this.cons]!;
+        const indexBindings = withEach(actual, (fieldType, name) =>
+            new OpaqueValue(name.description!, () => fieldType)
+        );
+        const indexEnv = new Environment(declaration.resultIndex.context, indexBindings);
+        const resultIndex = new QuotedValue(declaration.resultIndex.expression, indexEnv);
+        if(!resultIndex.myType.coercesTo(signature.indexType)) {
+            throw new Error(`Invalid instantiated index for ${signature.id}.${this.cons.description}: expected ${signature.indexType.toString()} but got ${resultIndex.myType.toString()}`);
+        }
+        return new Constructor(signature, this.cons, resultIndex);
     }
     evalExpr(env: Environment) {
         const cls = this.cls.evalExpr(env);
         const fields = withEach(this.fields, x => x.evalExpr(env));
         if(!(cls instanceof Class)) throw new Error(`${this.cls.toString()} is not a class`);
-        return new Obj(cls, this.cons, fields);
+        if(!(this.cons in cls.factory.constructors)) throw new Error(`Bad constructor for ${this.cls.toString()}`);
+        const resultIndexExpression = cls.factory.constructors[this.cons]!.resultIndex;
+        const indexEnv = new Environment(cls.context, fields);
+        const resultIndex = new QuotedValue(resultIndexExpression, indexEnv);
+        return new Obj(cls, this.cons, fields, resultIndex);
     }
 }
 
@@ -759,13 +800,30 @@ function comparePair(source: Value, target: Value, seen: TypeComparisonPairs) {
     targets.add(target);
     return false;
 }
+// TODO: make this a bit smarter
+function compatibleIndexTemplates(actual: QuotedValue, required: QuotedValue): boolean {
+    if(actual == required) return true;
+    const left = actual.myType.prune(), right = required.myType.prune();
+    if(left instanceof Unknown) return left.unifiesWith(right);
+    if(right instanceof Unknown) return right.unifiesWith(left);
+    if(left instanceof UnitType && right instanceof UnitType) return true;
+    return false;
+}
 // this checks whether constructors are compatible
 function compareConstructorMaps(sourceOwner: Value, source: SomeConstructors, targetOwner: Value, target: SomeConstructors, seen: TypeComparisonPairs) {
     if(comparePair(sourceOwner, targetOwner, seen)) return true; // yeah, we got that one already.
     const available = new Set(Reflect.ownKeys(source));
     for(const constructor of Reflect.ownKeys(target) as symbol[]) {
         if(!available.has(constructor)) return false;
-        const actualFields = source[constructor]?.parameters, requiredFields = target[constructor]?.parameters;
+        const actualInfo = source[constructor], requiredInfo = target[constructor];
+        const actualFields = actualInfo?.parameters, requiredFields = requiredInfo?.parameters;
+        const sameDeclaration = sourceOwner instanceof Signature && targetOwner instanceof Signature && sourceOwner.inst.factory == targetOwner.inst.factory;
+        if(
+            !sameDeclaration
+            && actualInfo?.resultIndex
+            && requiredInfo?.resultIndex
+            && !compatibleIndexTemplates(actualInfo.resultIndex, requiredInfo.resultIndex)
+        ) return false;
         // this means that the `target` was a `Blueprint` and didn't give a requirement for the fields
         if(requiredFields == undefined) continue;
         // this means the `source` was a `Blueprint` and doesn't know what its fields are yet
@@ -809,19 +867,23 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
     // can match up with each other
     if(source instanceof Constructor) {
         if(target instanceof Constructor) {
-            return source.cons == target.cons && structurallyAssignable(source.signature, target.signature, seen);
+            return source.cons == target.cons
+                && structurallyAssignable(source.signature, target.signature, seen)
+                && compatibleIndexTemplates(source.resultIndex, target.resultIndex);
         } else if(target instanceof Specification) {
             return structurallyAssignable(source.signature, target.getSignature(), seen);
-        } else if(target instanceof Blueprint || target instanceof Signature) {
+        } else if(target instanceof Signature) {
+            return structurallyAssignable(source.signature, target, seen);
+        } else if(target instanceof Blueprint) {
             return compareConstructorMaps(source.signature, source.signature.constructors, target, target.constructors, seen);
         }
         return false;
     } else if(source instanceof Specification) {
         if(target instanceof Specification) {
-            return structurallyAssignable(
-                source.getSignature(), target.getSignature(), seen
-            );
-        } else if(target instanceof Blueprint || target instanceof Signature) {
+            return structurallyAssignable(source.getSignature(), target.getSignature(), seen);
+        } else if(target instanceof Signature) {
+            return structurallyAssignable(source.getSignature(), target, seen);
+        } else if(target instanceof Blueprint) {
             const signature = source.getSignature();
             return compareConstructorMaps(signature, signature.constructors, target, target.constructors, seen);
         }
@@ -829,7 +891,10 @@ function structurallyAssignable(actual: Value, required: Value, seen: TypeCompar
     } else if(source instanceof Signature) {
         if(target instanceof Specification) {
             return structurallyAssignable(source, target.getSignature(), seen);
-        } else if(target instanceof Blueprint || target instanceof Signature) {
+        } else if(target instanceof Signature) {
+            return structurallyAssignable(source.indexType, target.indexType, seen)
+                && compareConstructorMaps(source, source.constructors, target, target.constructors, seen);
+        } else if(target instanceof Blueprint) {
             return compareConstructorMaps(source, source.constructors, target, target.constructors, seen);
         }
         return false;
@@ -897,16 +962,11 @@ class Destructure extends Expression {
         } else {
             throw new Error(`${this.obj.toString()} does not have fields, it is: ${obj.toString()}`);
         }
-
-        // Bind known fields, plus any explicitly requested fields whose types
-        // are still being inferred.
+        // bind known fields
         const table: SymTable = {};
         for(const name of fieldNames) {
             const fieldType = fieldTypes[name]!;
-            table[this.rebind[name] || name] = new OpaqueValue(
-                name.description ?? name.toString(),
-                () => fieldType.tryNormalize()
-            );
+            table[this.rebind[name] || name] = new OpaqueValue(name.description ?? name.toString(), () => fieldType.tryNormalize());
         }
         const innerEnv = new Environment(env, table);
         return this.then.checkExprType(innerEnv);
@@ -988,10 +1048,18 @@ class Pattern extends Expression {
             // how we deal with that depends on what the expression is to begin with
             // for a `Specification`, we want to create a `Constructor` of the appropriate type,
             // for a `Constructor` we make a specialized `Constructor`, etc...
-            const narrowedType = type instanceof Specification ? new Constructor(type.getSignature(), arm)
-                : type instanceof Constructor ? new Constructor(type.signature, arm)
-                : blueprint ? blueprint.pickConstructor(arm)
-                : type;
+            let narrowedType: Value;
+            if(type instanceof Specification) {
+                const signature = type.getSignature();
+                narrowedType = new Constructor(signature, arm, signature.constructors[arm]!.resultIndex);
+            } else if(type instanceof Constructor) {
+                const resultIndex = type.cons == arm ? type.resultIndex : type.signature.constructors[arm]!.resultIndex;
+                narrowedType = new Constructor(type.signature, arm, resultIndex);
+            } else if(blueprint) {
+                narrowedType = blueprint.pickConstructor(arm);
+            } else {
+                narrowedType = type;
+            }
             const newEnv = this.bindTo
             ? env.and(this.bindTo, new OpaqueValue(this.bindTo.description!, () => narrowedType))
             : this.object instanceof Identifier
@@ -1062,10 +1130,17 @@ const someBools = new Construct(makeMeANewList(), S("cons"), [
 // but I think that can be automated a bit
 class GenericClass extends Expression {
     lambda: Lambda;
-    constructor(public classMarker: symbol, public genericMarkers: symbol[], public constructors: Record<symbol, ConstructorInfo>) {
+    constructors: Record<symbol, ConstructorInfo>;
+    constructor(
+        public classMarker: symbol,
+        public genericMarkers: symbol[],
+        constructors: Record<symbol, SomeConstructorInfo>,
+        public indexType: Expression = new Literal(new UnitType())
+    ) {
         super();
+        this.constructors = withEach(constructors, fillIndex);
         // slurp up the generics one by one...
-        let counter = 1, lambda = new Lambda(genericMarkers.at(-1)!, new Let(classMarker, new Factory(this.uppercaseName, constructors), new Identifier(classMarker)));
+        let counter = 1, lambda = new Lambda(genericMarkers.at(-1)!, new Let(classMarker, new Factory(this.uppercaseName, this.constructors, indexType), new Identifier(classMarker)));
         while(counter < genericMarkers.length) {
             counter++;
             lambda = new Lambda(genericMarkers.at(-counter)!, lambda);
@@ -1397,7 +1472,7 @@ class InvokeAuto extends Expression {
 // that means expressions need to be types now I guess
 class QuotedTypeData extends Data {
     constructor(public innerType: Value) { super(); }
-    toString() { return `{${this.innerType.toString()}}`; }
+    toString() { return `⟦${this.innerType.toString()}⟧`; } // check out these fancy brackets I found on the interwebs
 }
 class QuotedType extends Value {
     constructor(public innerType: Value) { super(new QuotedTypeData(innerType)); }
@@ -1408,18 +1483,21 @@ class QuotedValueData extends Data {
     toString() { return `"${this.expression.toString()}"`; }
 }
 class QuotedValue extends Value {
-    constructor(public expression: Expression, public context: Environment, public innerType: Value) {
-        super(new QuotedValueData(expression, context, innerType), () => new QuotedType(innerType));
+    myType: Value;
+    constructor(public expression: Expression, public context: Environment) {
+        const myType = expression.checkExprType(context);
+        super(new QuotedValueData(expression, context, myType), () => new QuotedType(myType));
+        this.myType = myType;
     }
 }
+
 // a literal expression that we're holding without evaluating it
 // this allows expressions themselves to be used as types... woah...
 class Quote extends Expression {
     constructor(public expression: Expression) { super(); }
     toString() { return `"${this.expression.toString()}"`; }
     capture(env: Environment) {
-        const inferredType = this.expression.checkExprType(env);
-        return new QuotedValue(this.expression, env, inferredType);
+        return new QuotedValue(this.expression, env);
     }
     checkExprType(env: Environment) { return this.capture(env).getType(); }
     evalExpr(env: Environment) { return this.capture(env); }
@@ -1437,6 +1515,25 @@ class Evaluate extends Expression {
         const code = this.quote.evalExpr(env).tryUnwrap();
         if(!(code instanceof QuotedValue)) throw new Error(`${this.quote.toString()} did not evaluate to a quoted value`);
         return code.expression.evalExpr(code.context);
+    }
+}
+
+// now that we have index types, there has to be a way to actually extract them
+class Index extends Expression {
+    constructor(public obj: Expression) { super(); }
+    toString() { return `(${this.obj.toString()}).index`; }
+    checkExprType(env: Environment) {
+        const objType = this.obj.checkExprType(env).prune().tryUnwrap();
+        if(objType instanceof Constructor) return objType.signature.indexType;
+        else if(objType instanceof Signature) return objType.indexType;
+        else if(objType instanceof Specification) return objType.getSignature().indexType;
+        else if(objType instanceof Unknown) return new Unknown(Unknown.nextMetavariable());
+        else throw new Error(`Couldn't find an index type on ${this.obj.toString()}, it is: ${objType.toString()}`);
+    }
+    evalExpr(env: Environment) {
+        const obj = this.obj.evalExpr(env).tryUnwrap();
+        if(!(obj instanceof Obj)) throw new Error(`${this.obj.toString()} is not an object, it is: ${obj.toString()}`);
+        return obj.index.expression.evalExpr(obj.index.context);
     }
 }
 
@@ -1622,7 +1719,7 @@ list.debug(); / Λ : Γ List (nil, cons<head=? T, tail=*Γ List (nil, cons<…>)
 const someBools = new Construct(list, S("cons"), {
     [S("head")]: _false, [S("tail")]: new Construct(list, S("cons"), {
         [S("head")]: _true, [S("tail")]: new Construct(list, S("nil"), {})
-})
+    })
 });
 someBools.debug(); / Θ <head=Θ : Ξ false : Δ Bool, tail=Θ <head=Θ : Ξ true : Δ Bool, tail=Θ : Ξ nil : Δ List> : Ξ cons : Δ List> : Ξ cons : Δ List /
 const aFewNats = new Construct(list, S("cons"), {
@@ -1713,3 +1810,29 @@ const __1 = new Quote(_1);
 __1.debug(); / "ζ (nat = Ψ Nat; ι nat).succ (pred=ζ (nat = Ψ Nat; ι nat).zero ())" : [Ξ succ : Δ Nat] /
 new Evaluate(__1).debug(); / Θ <pred=Θ : Ξ zero : Δ Nat> : Ξ succ : Δ Nat /
 // trying to quote something that isn't defined will give an error
+
+// indexed types!! yippee!! they're kinda like types that run code when you instantiate them
+// kinda useful when you want to hold more information than just a type's parameters
+// let's make a `List` that also keeps track of its length
+const vec = new GenericClass(S("vec"), [S("T")], ({
+    [S("nil")]: {parameters: {}, resultIndex: _0},
+    [S("cons")]: {parameters: {
+        [S("head")]: new Identifier(S("T")), [S("tail")]: new Identifier(S("vec"))
+    }, resultIndex: new Construct(nat, S("succ"), {[S("pred")]: new Index(new Identifier(S("tail")))})}
+}), nat);
+vec.debug();
+const emptyVec = new Construct(vec, S("nil"), {});
+emptyVec.debug();
+new Index(emptyVec).debug();
+const singletonVec = new Construct(vec, S("cons"), {
+    [S("head")]: _true,
+    [S("tail")]: emptyVec
+});
+singletonVec.debug();
+new Index(singletonVec).debug();
+const twoElementVec = new Construct(vec, S("cons"), {
+    [S("head")]: _false,
+    [S("tail")]: singletonVec
+});
+twoElementVec.debug();
+new Index(twoElementVec).debug();
