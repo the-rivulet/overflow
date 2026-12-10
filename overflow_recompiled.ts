@@ -9,6 +9,20 @@ function size(record: Record<any, any>) {
     return Reflect.ownKeys(record).length;
 }
 
+// make the strings printed by `Expression.debug()` a little easier to read.
+// this intentionally hardcodes natural numbers and a few other things
+// so it'll need to be updated if I change the way I do those, or represent classes in general
+function formatDebugOutput(output: string): string {
+    let formatted = output.replace(/Θ : Ξ zero : Δ Nat/g, "0");
+    // reduce successors, breaking when no changes are made during an iteration
+    const succ = /Θ <pred=(\d+)> : Ξ succ : Δ Nat/g;
+    while(true) {
+        const next = formatted.replace(succ, (_, pred) => (BigInt(pred) + 1n).toString());
+        if(next == formatted) return formatted;
+        formatted = next;
+    }
+}
+
 // `Data` is just anything that can be stored in a variable
 // for example, 1, "yes", (x: number) => x, new Foo(), Foo, etc... are all data
 // and number, string, number => number, Foo, *, etc... are their types
@@ -220,11 +234,15 @@ abstract class Expression {
             }
             // then finally evaluate the result
             expr.checkExprType(env).toString(); // check its type to make sure it's valid
-            console.log(expr.evalExpr(env).toString());
+            console.log(formatDebugOutput(expr.evalExpr(env).toString()));
         } catch(e) {
             if(e instanceof Error) console.warn(e.stack);
             else throw e;
         }
+    }
+    definitionallyEquals(other: Expression, env: Environment, otherEnv: Environment = env): boolean {
+        // to be overriden by subclasses 
+        return this == other && env == otherEnv;
     }
 }
 // first, there needs to be a way to add a dummy expression that doesn't do anything
@@ -239,12 +257,19 @@ class OpaqueExpr extends Expression {
     toString() { return this.name; }
     checkExprType(_: Environment) { return this.type; }
     evalExpr(_: Environment) { return new OpaqueValue(this.name, () => this.type); }
+    definitionallyEquals(other: Expression, _: Environment, __: Environment): boolean { return this == other; }
 }
 class Literal extends Expression {
     constructor(public type: Value = new UniverseType()) { super(); }
     toString() { return this.type.toString(); }
     checkExprType(_: Environment) { return this.type; }
     evalExpr(_: Environment) { return new OpaqueValue(this.type.toString(), () => this.type); }
+    definitionallyEquals(other: Expression, _: Environment, __: Environment) {
+        if(!(other instanceof Literal)) return false;
+        else if(this.type instanceof UnitType && other.type instanceof UnitType) return true;
+        else if(this.type instanceof UniverseType && other.type instanceof UniverseType && this.type.universeLevel == other.type.universeLevel) return true;
+        else return false;
+    }
 }
 
 // the environment, which holds defined identifiers
@@ -336,6 +361,12 @@ class Identifier extends Expression {
     evalExpr(env: Environment) {
         // nice and simple.
         return env.get(this.name);
+    }
+    definitionallyEquals(other: Expression, env: Environment, otherEnv: Environment = env) {
+        if(!(other instanceof Identifier)) return false;
+        const a = env.tryGet(this.name), b = otherEnv.tryGet(other.name);
+        if(a == undefined || b == undefined) return false;
+        else return a == b;
     }
 }
 
@@ -503,6 +534,11 @@ class Call extends Expression {
         const newEnv = func.context.and(func.lambda.argument, arg);
         return func.lambda.body.evalExpr(newEnv);
     }
+    definitionallyEquals(other: Expression, env: Environment, otherEnv: Environment) {
+        if(!(other instanceof Call)) return false;
+        return this.func.definitionallyEquals(other.func, env, otherEnv)
+            && this.argument.definitionallyEquals(other.argument, env, otherEnv);
+    }
 }
 
 // next thing to add is classes!! they're a little tricky, so I'll have to be careful
@@ -641,7 +677,7 @@ class ObjData extends Data {
     // an object's data consists of the class that was used to construct it, the constructor that was used,
     // and all of the fields
     constructor(public cls: Class, public cons: symbol, public fields: Record<symbol, Value>, public index: QuotedValue) { super(); }
-    toString() { return `Θ${size(this.fields) ? ` <${mapEach(this.fields, (x, k) => k.description + "=" + x.toString(false)).join(", ")}>` : ""}${this.index.myType.assignableTo(new UnitType()) ? "" : ` [${this.index.data.toString(false)}]`}`; }
+    toString() { return `Θ${size(this.fields) ? ` <${mapEach(this.fields, (x, k) => k.description + "=" + x.toString(false)).join(", ")}>` : ""}${this.index.myType.assignableTo(new UnitType()) ? "" : ` [${this.index.expression.evalExpr(this.index.context).toString()}]`}`; }
 }
 class Obj extends Value {
     // an object, like true or 1 or (3.0, 4.0) or something else
@@ -800,7 +836,7 @@ function comparePair(source: Value, target: Value, seen: TypeComparisonPairs) {
     targets.add(target);
     return false;
 }
-// TODO: make this a bit smarter
+// might be useful to make this a bit smarter
 function compatibleIndexTemplates(actual: QuotedValue, required: QuotedValue): boolean {
     if(actual == required) return true;
     const left = actual.myType.prune(), right = required.myType.prune();
@@ -1149,6 +1185,7 @@ class GenericClass extends Expression {
     }
     private get uppercaseName() { return this.classMarker.description![0]!.toUpperCase() + this.classMarker.description!.slice(1); }
     toString() { return `Ω ${this.uppercaseName}<${this.genericMarkers.map(x => x.description).join(", ")}>`; }
+    desugar() { return this.lambda; }
     makeMeANewOne() {
         // ...then resolve them in the opposite order
         let counter = 1, result = new Call(this.lambda, new Literal(new Unknown(this.genericMarkers[0]!)));
@@ -1537,6 +1574,18 @@ class Index extends Expression {
     }
 }
 
+// time for some advanced index typing
+// this value is a wrapper around `Signature` that also specifies the `QuotedValue` that it should have
+class IndexedTypeData extends Data {
+    constructor(public signature: Signature, public index: QuotedValue) { super(); }
+    toString() { return this.signature.toString() + " with index " + this.index.toString(); }
+}
+class IndexedType extends Value {
+    constructor(public signature: Signature, public index: QuotedValue) {
+        super(new IndexedTypeData(signature, index));
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////////////
 // this area will be used to run tests.
 // first, defining some variables...
@@ -1836,3 +1885,28 @@ const twoElementVec = new Construct(vec, S("cons"), {
 });
 twoElementVec.debug();
 new Index(twoElementVec).debug();
+
+// pairs and equality, oh my
+const pair = new GenericClass(S("pair"), [S("A")], {
+    [S("mk")]: {
+        parameters: {
+            [S("fst")]: new Identifier(S("A")),
+            [S("snd")]: new Identifier(S("A")),
+        }
+    }
+});
+const pairOfA = new Call(pair.desugar(), new Identifier(S("A")));
+const equals = new GenericClass(S("equals"), [S("A")], {
+    [S("refl")]: {
+        parameters: {
+            [S("value")]: new Identifier(S("A")),
+        },
+        resultIndex: new Construct(pairOfA, S("mk"), {
+            [S("fst")]: new Identifier(S("value")),
+            [S("snd")]: new Identifier(S("value")),
+        })
+    }
+}, pairOfA);
+equals.debug();
+const oneEqOne = new Construct(equals, S("refl"), {[S("value")]: _1});
+oneEqOne.debug();
