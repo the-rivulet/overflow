@@ -1,4 +1,4 @@
-console.info(`Welcome to Overflow//Recompiled\nCurrent version: 2.0.1 (Rebuilt.Alpha)`);
+console.info(`Welcome to Overflow//Recompiled\nCurrent version: 2.1.0 (Rebuilt.Functional)`);
 
 /** names. every name stores a string (for me to read) and a symbol (for programs to read) */
 class Name {
@@ -54,13 +54,13 @@ abstract class Scope<T> {
     // they share some fundamental operations, too.
     tryGet(desire: symbol): T | undefined {
         const direct = this.bindings.get(desire);
-        if(direct) return direct;
-        else if(this.parent) return this.parent.tryGet(desire);
+        if(direct != undefined) return direct;
+        else if(this.parent != undefined) return this.parent.tryGet(desire);
         else return undefined;
     }
     get(desire: symbol) {
         const tg = this.tryGet(desire);
-        if(tg) return tg;
+        if(tg != undefined) return tg;
         else throw new Error(`Could not find ${desire.description} in scope`);
     }
 }
@@ -94,7 +94,8 @@ it's a separate thing because we might want to try multiple possible `MetaContex
 environment during elaboration.
 */
 class MetaContext {
-    private assignments = new Map<Metavariable, Value>();
+    assignments = new Map<Metavariable, Value>();
+    ulAssignments = new Map<symbol, Level>();
     resolve(value: Value) {
         // repeatedly resolve the metavariable as much as possible
         const visited = new Set<Metavariable>();
@@ -107,18 +108,14 @@ class MetaContext {
         }
         return value;
     }
-    assign(meta: Metavariable, value: Value) {
-        // TODO: ensure that this is safe to do
-        this.assignments.set(meta, value);
-    }
     /** assert that two values are equal, and assign metavariables to make it so */
     unify(left: Value, right: Value) {
         left = this.resolve(left);
         right = this.resolve(right);
         if(left == right) return;
         // assign metavariables as needed
-        if(left instanceof Metavariable) { this.assign(left, right); return; }
-        if(right instanceof Metavariable) { this.assign(right, left); return; }
+        if(left instanceof Metavariable) { this.assignments.set(left, right); return; }
+        if(right instanceof Metavariable) { this.assignments.set(right, left); return; }
         // otherwise, simply confirm that the values are equal
         if(!left.unifyTo(right, this)) throw new Error(`Cannot unify ${left.toString()} with ${right.toString()}`);
     }
@@ -142,11 +139,37 @@ interface Scopes { ctx: Context; meta: MetaContext; }
 /** this is the type of types.
 this should hopefully make it clear why the `type` field has to be lazy... */
 class UniverseType extends Value {
-    constructor(public universeLevel = 0) {
-        super(() => new UniverseType(universeLevel + 1));
+    constructor(public universeLevel: Level = new ZeroLevel()) {
+        super(() => new UniverseType(new NextLevel(universeLevel)));
     }
-    toString() { return "Type" + (this.universeLevel >= 1 ? " " + this.universeLevel : ""); }
+    toString() {
+        return "Type";
+    }
 }
+// ok, this type isn't as simple as I thought.
+// cause "universe levels" need to be a special thing too, apparently???
+abstract class Level {
+    abstract simplify(meta: MetaContext): Level;
+}
+class ZeroLevel extends Level {
+    simplify(_: MetaContext) { return this; }
+}
+class NextLevel extends Level {
+    constructor(public previousLevel: Level) { super(); }
+    simplify(m: MetaContext) { return new NextLevel(this.previousLevel.simplify(m)); }
+}
+class MaxLevel extends Level {
+    constructor(public levels: Level[]) { super(); }
+    simplify(m: MetaContext) { return new MaxLevel(this.levels.map(x => x.simplify(m))); }    
+}
+class NamedLevel extends Level {
+    constructor(public name: Name) { super(); }
+    simplify(m: MetaContext): Level {
+        const a = m.ulAssignments.get(this.name.id);
+        return a == undefined ? this : a.simplify(m);
+    }
+}
+
 // let's also create our first `Expression`
 /** this one is kinda unique since its parameter is a direct `Value`.
 this is how `Value`s can be inserted into `Expression`s */
@@ -161,14 +184,6 @@ class TLiteral extends Term {
     toString() { return this.value.toString(); }
     eval(_: Environment) { return this.value; }
 }
-
-// we can try evaluating this expression to see what we get
-// it's nothing too interesting...
-console.log(
-    new Literal(new UniverseType())
-        .check({ctx: new Context(), meta: new MetaContext()})
-        .display()
-);
 
 // the next order of business is working with `Scope`s!
 /** creates a new `Scope` to hold the given binding, then runs another expression inside it.
@@ -209,9 +224,125 @@ class TIdentifier extends Term {
     eval(env: Environment) { return env.get(this.name.id); }
 }
 
-// let's try defining a variable and then getting it back
-console.log(
-    (x => new With(x, new Literal(new UniverseType(7)), new Identifier(x)))(new Name("x"))
-        .check({ctx: new Context(), meta: new MetaContext()})
-        .display()
-);
+// ok, time for the next step... FUNCTIONS!!
+// we'll start with some normal-ish ones, then use those as a foundation for fancier "dependent" ones
+// first, the function type itself...
+/** a "simple" function just maps things from one type to another, and the type doesn't bother keeping
+track of the body */
+class FunctionType extends Value {
+    constructor(public inType: Value, public outType: Value) { super(() => new UniverseType()); }
+    toString() { return "function type"; }
+}
+/** oddly enough, `Func` AND `FunctionType` are both `Value`s!
+there's a hierarchy here: Func -> FunctionType -> UniverseType */
+class Func extends Value {
+    constructor(public binder: Name, public inType: Value, public body: Term, public closure: Environment) {
+        super(() => new FunctionType(inType, body.type));
+    }
+    toString() { return "function"; }
+}
+/** a `Lambda` is the `Expression`-ified version of a `Func`.
+that is to say, it constructs a `Func`. */
+class Lambda extends Expression {
+    constructor(public binder: Name, public body: Expression) { super(); }
+    toString() { return "lambda"; }
+    check(s: Scopes) {
+        // this is our first foray into those weird "metavariables" mentioned earlier
+        // we're going to have to use one to create a dummy argument
+        // but first we're going to make a META-metavariable for the universe level of the metavariable -v-
+        const universeLevel = new NamedLevel(new Name("universe level"));
+        // and now we can do the variable itself
+        const argType = new Metavariable(new Name("argument"), new UniverseType(universeLevel), s.ctx);
+        // finally, we'll evaluate the body, providing the argument
+        const ctx = s.ctx.extend(this.binder.id, {type: argType});
+        const checkedBody = this.body.check({...s, ctx});
+        return new TLambda(this.binder, argType, checkedBody);
+    }
+}
+class TLambda extends Term {
+    constructor(public binder: Name, public inType: Value, public body: Term) {
+        super(new FunctionType(inType, body.type));
+    }
+    toString() { return "lambda"; }
+    eval(env: Environment) {
+        return new Func(this.binder, this.inType, this.body, env);
+    }
+}
+
+/** functions aren't useful without a way to call them! */
+class Apply extends Expression {
+    constructor(public readonly func: Expression, public readonly argument: Expression) { super(); }
+    toString(): string { return `(${this.func.toString()}) (${this.argument.toString()})`; }
+
+    check(s: Scopes): Term {
+        const func = this.func.check(s);
+        let functionType = s.meta.resolve(func.type);
+        // calling a metavariable should resolve it to a function type
+        if(functionType instanceof Metavariable) {
+            const inputLevel = new NamedLevel(new Name("argument_universe"));
+            const outputLevel = new NamedLevel(new Name("result_universe"));
+            const inputType = new Metavariable(
+                new Name("argument_type"),
+                new UniverseType(inputLevel),
+                s.ctx,
+            );
+            const outputType = new Metavariable(
+                new Name("result_type"),
+                new UniverseType(outputLevel),
+                s.ctx,
+            );
+            s.meta.unify(functionType, new FunctionType(inputType, outputType));
+            functionType = s.meta.resolve(functionType);
+        }
+        // calling a non-function shouldn't work
+        if(!(functionType instanceof FunctionType)) {
+            throw new Error(`Expected to call a function, but got ${functionType.toString()}`);
+        }
+        const argument = this.argument.check(s);
+        s.meta.unify(functionType.inType, argument.type); // make sure the argument type is right
+        const resultType = s.meta.resolve(functionType.outType);
+        return new TApply(func, argument, resultType);
+    }
+}
+class TApply extends Term {
+    constructor(public func: Term, public argument: Term, public outType: Value) { super(outType); }
+    toString() { return `(${this.func.toString()}) (${this.argument.toString()})`; }
+    eval(env: Environment) {
+        const fn = this.func.eval(env), argument = this.argument.eval(env);
+        if(!(fn instanceof Func)) {
+            throw new Error(`${fn.toString()} is not a function`);
+        }
+        return fn.body.eval(fn.closure.extend(fn.binder.id, argument));
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// this part of the file runs some tests to make sure everything's working.
+function expect(test: boolean, failMessage = "Test failed") {
+    if(!test) console.warn(failMessage);
+}
+
+// elaborating and evaluating expressions
+const simpleExpr = new Literal(new UniverseType());
+const simpleExprT = simpleExpr.check({ctx: new Context(), meta: new MetaContext()});
+const simpleExprV = simpleExprT.eval(new Environment());
+expect(simpleExprV instanceof UniverseType && simpleExprV.universeLevel instanceof ZeroLevel, "Literal should preserve its inner type");
+
+// working with variables
+const withAndIdentifier = (x => new With(x, new Literal(new UniverseType()), new Identifier(x)))(new Name("x"));
+const withAndIdentifierT = withAndIdentifier.check({ctx: new Context(), meta: new MetaContext()});
+const withAndIdentifierV = withAndIdentifierT.eval(new Environment());
+expect(withAndIdentifierT.type instanceof UniverseType && withAndIdentifierT.type.universeLevel instanceof NextLevel, "With should hold a Type 1 value");
+expect(withAndIdentifierV instanceof UniverseType && withAndIdentifierV.universeLevel instanceof ZeroLevel, "Identifier should retrieve the variable from With");
+
+// calling a function
+const x = new Name("x");
+const identity = new Lambda(x, new Identifier(x));
+const identityT = identity.check({ctx: new Context(), meta: new MetaContext()});
+const identityV = identityT.eval(new Environment());
+expect(identityV.binder.id == x.id, "Parameter name ID should stay the same");
+expect(identityV.body instanceof TIdentifier, "Body should be elaborated correctly");
+const callMe = new Apply(identity, new Literal(new UniverseType()));
+const callMeT = callMe.check({ctx: new Context(), meta: new MetaContext()});
+const callMeV = callMeT.eval(new Environment());
+expect(callMeV instanceof UniverseType && callMeV.universeLevel instanceof ZeroLevel, "Identity function should return its argument");
