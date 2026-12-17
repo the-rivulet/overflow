@@ -1,4 +1,4 @@
-console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.4.0`);
+console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.5.0`);
 
 /** names. every name stores a string (for me to read) and a symbol (for programs to read).
 the symbols are useful when I want to avoid accidentally causing name collisions. */
@@ -14,16 +14,10 @@ abstract class Expression {
     if its type cannot be generated (due to a type error). */
     abstract check(scopes: Scopes): Term;
     /** similar to `check`, but we have a known expected type. */
-    verify(scopes: Scopes, expectedType: Term) {
-        let checked: Term | undefined, actualType: Term | undefined;
-        const success = scopes.mc.transaction(() => {
-            checked = this.check(scopes);
-            actualType = checked.type(scopes.vc);
-            return actualType.unify(expectedType, scopes);
-        });
-        if(!success || checked == undefined) {
-            throw new Error(`Expected ${this.toString()} to have type ${expectedType.toString()}, but it had type ${actualType?.toString() ?? "<unknown>"}`);
-        }
+    verify(scopes: Scopes, expectedType: Term): Term {
+        const checked = this.check(scopes);
+        const actualType = checked.type(scopes);
+        if(!actualType.tryUnify(expectedType, scopes)) throw new Error("Expression does not have the expected type");
         return checked;
     }
 }
@@ -40,12 +34,14 @@ abstract class Term {
     /** returns `true` if this is definitionally equal to `other` */
     abstract isDefEq(other: Term, scopes: Scopes): boolean;
     /** determines the type of this value */
-    abstract type(vc: ValueContext): Term;
+    abstract type(scopes: Scopes): Term;
     /** evaluates this term. this may be non-pure. by default it does nothing... */
     evaluate(vc: ValueContext): Term { return this; }
+    /** Evaluate with access to ALL contexts. most classes won't care. */
+    evaluateIn(scopes: Scopes) { return this.evaluate(scopes.vc); }
     /** turns this term into "weak head normal form", basically `evaluate` but it does a little more work */
     whnf(scopes: Scopes): Term {
-        const evaluated = this.evaluate(scopes.vc);
+        const evaluated = this.evaluateIn(scopes);
         if(evaluated == this) return this; // `evaluate` made no progress
         return evaluated.whnf(scopes);
     }
@@ -154,9 +150,9 @@ class MetaContext {
             else if(dependencyMeta == undefined) return false;
             else if(!meta.localTC.containsContext(dependencyMeta.localTC)) return false;
         }
-        const actualType = solution.type(meta.localVC);
-        const expectedType = meta.expectedType.evaluate(meta.localVC);
         const localScopes: Scopes = {tc: meta.localTC, vc: meta.localVC, mc: this};
+        const actualType = solution.type(localScopes);
+        const expectedType = meta.expectedType.evaluate(meta.localVC);
         return actualType.isDefEq(expectedType, localScopes);
     }
     /** commits a new assignment if it is valid, returns `false` if not */
@@ -274,7 +270,7 @@ class Variable extends Term {
         // the variables both evaluated into non-variable things, so let's check those
         return left.isDefEq(right, scopes);
     }
-    type(vc: ValueContext) { return this.declaredType.evaluate(vc); }
+    type(scopes: Scopes) { return this.declaredType.evaluateIn(scopes); }
     evaluate(vc: ValueContext): Term { return vc.get(this.name.id) ?? this; }
     /** add this variable and its types to the scope list */
     addTo(scopes: Scopes): Scopes {
@@ -285,7 +281,7 @@ class Variable extends Term {
         };
     }
     whnf(scopes: Scopes): Term {
-        const id = this.name.id, value = this.evaluate(scopes.vc);
+        const id = this.name.id, value = this.evaluateIn(scopes);
         if(value == this || (value instanceof Variable && value.name.id == id)) return value;
         else return value.whnf(scopes);
     }
@@ -351,6 +347,32 @@ class Closure implements TermMetadata {
     }
 }
 
+/** variant of `Closure` that captures the FULL scope */
+class TypeClosure implements TermMetadata {
+    private readonly metadata: TermMetadata;
+    constructor(
+        public binder: Name,
+        public inType: Term,
+        public compute: (scopes: Scopes) => Term,
+        public scopes: Scopes,
+        source: TermMetadata
+    ) {
+        this.metadata = captureMetadata(source.dependencies, source.freeVariables, scopes.vc, binder.id);
+    }
+    get dependencies() { return this.metadata.dependencies; }
+    get freeVariables() { return this.metadata.freeVariables; }
+    toString() { return this.compute(this.scopes).toString(); }
+    getScopes(argument: Term, baseScopes = this.scopes): Scopes {
+        return {
+            ...baseScopes,
+            tc: baseScopes.tc.extend(this.binder.id, this.inType),
+            vc: baseScopes.vc.extend(this.binder.id, argument)
+        };
+    }
+    apply(argument: Term, baseScopes = this.scopes) { return this.compute(this.getScopes(argument, baseScopes)); }
+    onVariable(neutral: Variable, baseScopes = this.scopes) { return this.apply(neutral, baseScopes); }
+}
+
 /** an expression for referencing a variable. */
 class IdExpr extends Expression {
     constructor(public variable: Name) { super(); }
@@ -364,22 +386,30 @@ class IdExpr extends Expression {
 
 /** dependent function types. they're functions where the output type depends on the input term... */
 class PiType extends Term {
-    /** a helper function to determine which universe level this should have (it should be the maximum of
-    the input universe levels) */
-    protected universeSort(vc: ValueContext): Universe {
-        const domain = this.inType.evaluate(vc), domainSort = domain.type(vc);
-        if(!(domainSort instanceof Universe)) throw new Error(`Expected function domain to be a type, but it was ${domain.toString()}`);
-        // compute the domain using a dummy variable
+    protected universeSort(scopes: Scopes): Universe {
+        const baseScopes = this.outType.scopes;
+        const currentScopes: Scopes = {
+            ...baseScopes,
+            ...scopes,
+            tc: baseScopes.tc,
+            vc: baseScopes.vc
+        };
+        const domain = this.inType.evaluate(currentScopes.vc);
+        const domainSort = domain.type(currentScopes).whnf(currentScopes);
+        if(!(domainSort instanceof Universe)) {
+            throw new Error(`Expected function domain to be a type, but it was ${domain.toString()}`);
+        }
         const fresh = new Variable(new Name(`_${this.binder.name}`), domain);
-        // "codomain"... fancy word that literally just means the function body
-        const env = this.outType.getEnv(fresh, vc), codomain = this.outType.compute(env);
-        const evaluatedCodomain = codomain.evaluate(env), codomainSort = evaluatedCodomain.type(env);
-        if(!(codomainSort instanceof Universe)) throw new Error(`Expected function codomain to be a type, but it was ${evaluatedCodomain.toString()}`);
-        return new Universe( Math.max(domainSort.level, codomainSort.level));
+        const codomain = this.outType.apply(fresh, currentScopes);
+        const codomainSort = codomain.type(this.outType.getScopes(fresh, currentScopes)).whnf(this.outType.getScopes(fresh, currentScopes));
+        if(!(codomainSort instanceof Universe)) {
+            throw new Error(`Expected function codomain to be a type, but it was ${codomain.toString()}`);
+        }
+        return new Universe(Math.max(domainSort.level, codomainSort.level));
     }
     ownDependencies: ReadonlySet<symbol>;
     ownFreeVars: ReadonlySet<symbol>;
-    constructor(public binder: Name, public inType: Term, public outType: Closure) {
+    constructor(public binder: Name, public inType: Term, public outType: TypeClosure) {
         super();
         this.ownDependencies = new Set([...this.inType.dependencies, ...this.outType.dependencies]);
         this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.outType.freeVariables]);
@@ -390,36 +420,41 @@ class PiType extends Term {
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof PiType && right instanceof PiType)) return false;
-        else if(!left.inType.isDefEq(right.inType, scopes)) return false;
-        // create one fresh new variable and check it in both domains
+        if(!left.inType.isDefEq(right.inType, scopes)) return false;
         const fresh = new Variable(new Name(`_${left.binder.name}`), left.inType);
+        const leftCodomain = left.outType.onVariable(fresh, {...left.outType.scopes, mc: scopes.mc});
+        const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
         const scopes2 = fresh.addTo(scopes);
-        // instantiate both codomain closures with the same variable
-        const leftCodomain = left.outType.onVariable(fresh), rightCodomain = right.outType.onVariable(fresh);
         return leftCodomain.isDefEq(rightCodomain, scopes2);
     }
-    /** use that function I defined earlier */
-    type(vc: ValueContext) { return this.universeSort(vc); }
-    evaluate(vc: ValueContext) {
-        return new ClosedPiType(this.binder, this.inType.evaluate(vc), new Closure(
-            this.binder, env => this.outType.compute(env), vc, this.outType
-        ), vc);
+    type(scopes: Scopes) { return this.universeSort(scopes); }
+    evaluate(vc: ValueContext) { return this.evaluateIn({...this.outType.scopes, vc}); }
+    evaluateIn(scopes: Scopes) {
+        const capturedScopes: Scopes = {...this.outType.scopes, ...scopes};
+        return new ClosedPiType(
+            this.binder,
+            this.inType.evaluateIn(scopes),
+            new TypeClosure(
+                this.binder,
+                this.inType,
+                innerScopes => this.outType.compute(innerScopes),
+                capturedScopes,
+                this.outType
+            ),
+            capturedScopes
+        );
     }
     normalize(scopes: Scopes) {
-        const baseCtx = this.outType.ctx;
-        const baseScopes = {...scopes, vc: baseCtx};
+        const baseScopes = this.outType.scopes;
         const normalizedInput = this.inType.normalize(baseScopes);
-        const normalizedOutput = new Closure(
+        const normalizedOutput = new TypeClosure(
             this.binder,
-            env => {
-                const codomainScopes: Scopes = {
-                    ...baseScopes,
-                    tc: baseScopes.tc.extend(this.binder.id, normalizedInput),
-                    vc: env
-                };
-                return this.outType.compute(env).normalize(codomainScopes);
+            normalizedInput,
+            innerScopes => {
+                const original = this.outType.compute(innerScopes);
+                return original.normalize(innerScopes);
             },
-            baseCtx,
+            baseScopes,
             this.outType
         );
         return new PiType(this.binder, normalizedInput, normalizedOutput);
@@ -429,64 +464,66 @@ class PiType extends Term {
         else if(!this.inType.unify(right.inType, scopes)) return false;
         const fresh = new Variable(new Name("unifier"), this.inType);
         const scopes2 = fresh.addTo(scopes);
-        const leftCodomain = this.outType.onVariable(fresh), rightCodomain = right.outType.onVariable(fresh);
+        const leftCodomain = this.outType.onVariable(fresh, {...this.outType.scopes, mc: scopes.mc});
+        const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
         return leftCodomain.unify(rightCodomain, scopes2);
     }
 }
 /** ...and once they're `evaluate`d, they capture their context... */
 class ClosedPiType extends PiType {
     private readonly capturedMetadata: TermMetadata;
-    constructor(binder: Name, inType: Term, outType: Closure, public myCtx: ValueContext) {
+    constructor(binder: Name, inType: Term, outType: TypeClosure, public myScopes: Scopes) {
         super(binder, inType, outType);
         this.capturedMetadata = captureMetadata(
             new Set([...inType.dependencies, ...outType.dependencies]),
             new Set([...inType.freeVariables, ...outType.freeVariables]),
-            myCtx,
+            myScopes.vc,
             binder.id
         );
     }
     get dependencies() { return this.capturedMetadata.dependencies; }
     get freeVariables() { return this.capturedMetadata.freeVariables; }
-    type() { return this.universeSort(this.myCtx); }
-    evaluate() { return this; /* avoid using `PiType`'s version */ }
+    type(scopes: Scopes) {
+        return this.universeSort({...scopes, ...this.myScopes, mc: scopes.mc});
+    }
+    evaluate() { return this; }
+    evaluateIn() { return this; }
     normalize(scopes: Scopes) {
-        const baseCtx = this.myCtx;
-        const baseScopes: Scopes = {...scopes, vc: baseCtx};
+        const baseScopes = {...scopes, ...this.myScopes, mc: scopes.mc};
         const normalizedInput = this.inType.normalize(baseScopes);
-        const normalizedOutput = new Closure(
+        const normalizedOutput = new TypeClosure(
             this.binder,
-            env => {
-                const codomainScopes: Scopes = {
-                    ...baseScopes,
-                    tc: baseScopes.tc.extend(this.binder.id, normalizedInput),
-                    vc: env
-                };
-                return this.outType.compute(env).normalize(codomainScopes);
-            },
-            baseCtx,
+            normalizedInput,
+            innerScopes => this.outType.compute(innerScopes).normalize(innerScopes),
+            baseScopes,
             this.outType
         );
-        return new ClosedPiType(this.binder, normalizedInput, normalizedOutput, baseCtx);
+        return new ClosedPiType(this.binder, normalizedInput, normalizedOutput, baseScopes);
     }
 }
+
 /** ...and this is the expression that constructs it. */
 class PiTypeExpr extends Expression {
     constructor(public binder: Name, public inType: Expression, public outType: Expression) { super(); }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
     check(scopes: Scopes) {
-        const inType = this.inType.check(scopes).evaluate(scopes.vc);
-        const inputSort = inType.type(scopes.vc).whnf(scopes);
-        if(!(inputSort instanceof Universe)) throw new Error(`Expected input to be a type, but it was ${inType.toString()}`)
-        // introduce the same neutral variable in both contexts to check them
-        const fresh = new Variable(this.binder, inType);
-        const env = scopes.vc.extend(this.binder.id, fresh);
-        const scopes2: Scopes = {...scopes, tc: scopes.tc.extend(this.binder.id, inType), vc: env};
+        const inType = this.inType.check(scopes).evaluateIn(scopes);
+        const inputSort = inType.type(scopes).whnf(scopes);
+        if(!(inputSort instanceof Universe)) {
+            throw new Error(`Expected input to be a type, but it was ${inType.toString()}`);
+        }
+        const fresh = new Variable(this.binder, inType), scopes2 = fresh.addTo(scopes);
         const outType = this.outType.check(scopes2);
-        const evaluatedOutType = outType.evaluate(env);
-        const outSort = evaluatedOutType.type(env).whnf(scopes2);
-        if(!(outSort instanceof Universe)) throw new Error(`Expected output to be a type, but it was ${evaluatedOutType.toString()}`);
-        // yay, it all worked out
-        return new PiType(this.binder, inType, new Closure(this.binder, env => outType.evaluate(env), scopes.vc, outType));
+        const evaluatedOutType = outType.evaluateIn(scopes2);
+        const outSort = evaluatedOutType.type(scopes2).whnf(scopes2);
+        if(!(outSort instanceof Universe)) {
+            throw new Error(`Expected output to be a type, but it was ${evaluatedOutType.toString()}`);
+        }
+        return new PiType(
+            this.binder,
+            inType,
+            new TypeClosure(this.binder, inType, innerScopes => outType.evaluateIn(innerScopes), scopes, outType)
+        );
     }
 }
 
@@ -512,16 +549,28 @@ class Pi extends Term {
         const leftBody = leftClosure.onVariable(fresh), rightBody = rightClosure.onVariable(fresh);
         return leftBody.isDefEq(rightBody, scopes2);
     }
-    type(vc: ValueContext) {
-        return new ClosedPiType(this.binder, this.inType.evaluate(vc), new Closure(
-            this.binder, env => this.body.type(env), vc, this.body
-        ), vc);
+    type(scopes: Scopes) {
+        const domain = this.inType.evaluate(scopes.vc);
+        const outType = new TypeClosure(
+            this.binder,
+            domain,
+            innerScopes => this.body.type(innerScopes),
+            scopes,
+            this.body
+        );
+        return new ClosedPiType(this.binder, domain, outType, scopes);
     }
     /** constructs a closure, usually as a fallback for `ClosedPi.closure` */
     closure(fallbackCtx: ValueContext) {
         return new Closure(this.binder, env => this.body.evaluate(env), fallbackCtx, this.body);
     }
-    evaluate(vc: ValueContext) { return new ClosedPi(this.binder, this.inType.evaluate(vc), this.body, vc); }
+    /** prefer `evaluateIn` when possible. */
+    evaluate(vc: ValueContext) {
+        return this.evaluateIn({tc: new TypeContext(), vc, mc: new MetaContext()});
+    }
+    evaluateIn(scopes: Scopes) {
+        return new ClosedPi(this.binder, this.inType.evaluate(scopes.vc), this.body, scopes);
+    }
     normalize(scopes: Scopes) {
         const baseCtx = scopes.vc;
         const localScopes = {...scopes, vc: baseCtx};
@@ -546,35 +595,42 @@ class Pi extends Term {
 /** a version of `Pi` that has captured the context given to it from `evaluate` */
 class ClosedPi extends Pi {
     private readonly capturedMetadata: TermMetadata;
-    constructor(binder: Name, inType: Term, body: Term, public myCtx: ValueContext) {
+    constructor(binder: Name, inType: Term, body: Term, public myScopes: Scopes) {
         super(binder, inType, body);
         this.capturedMetadata = captureMetadata(
             new Set([...inType.dependencies, ...body.dependencies]),
             new Set([...inType.freeVariables, ...body.freeVariables]),
-            myCtx,
+            myScopes.vc,
             binder.id
         );
     }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
     get dependencies() { return this.capturedMetadata.dependencies; }
     get freeVariables() { return this.capturedMetadata.freeVariables; }
-    type() {
-        return new ClosedPiType(this.binder, this.inType, new Closure(
-            this.binder, env => this.body.type(env), this.myCtx, this.body
-        ), this.myCtx);
+    type(scopes: Scopes) {
+        const capturedScopes: Scopes = {...this.myScopes, mc: scopes.mc};
+        const domain = this.inType;
+        const outType = new TypeClosure(
+            this.binder,
+            domain,
+            innerScopes => this.body.type(innerScopes),
+            capturedScopes,
+            this.body
+        );
+        return new ClosedPiType(this.binder, domain, outType, capturedScopes);
     }
-    /** constructs a `Closure` by binding this function's argument */
-    closure() { return new Closure(this.binder, env => this.body.evaluate(env), this.myCtx, this.body); }
-    evaluate() { return this; /* avoid using `Pi`'s version */ }
+    closure() {
+        return new Closure(this.binder, env => this.body.evaluate(env), this.myScopes.vc, this.body);
+    }
+    evaluate() { return this; }
+    evaluateIn() { return this; } // for some reason this is necessary to avoid a stack overflow
     normalize(scopes: Scopes) {
-        // similar to `Pi`'s version, but using this variable's own context
-        const baseCtx = this.myCtx;
-        const localScopes = {...scopes, vc: baseCtx};
-        const normalizedInput = this.inType.normalize(localScopes);
+        const baseScopes: Scopes = {...this.myScopes, mc: scopes.mc };
+        const normalizedInput = this.inType.normalize(baseScopes);
         const neutral = new Variable(this.binder, normalizedInput);
-        const bodyCtx = baseCtx.extend(this.binder.id, neutral);
-        const normalizedBody = this.body.normalize({...scopes, vc: bodyCtx});
-        return new ClosedPi(this.binder, normalizedInput, normalizedBody, baseCtx);
+        const bodyScopes = neutral.addTo(baseScopes);
+        const normalizedBody = this.body.normalize(bodyScopes);
+        return new ClosedPi(this.binder, normalizedInput, normalizedBody, baseScopes);
     }
 }
 
@@ -607,8 +663,8 @@ class PiExpr extends Expression {
         // when no annotation is supplied, create an unknown small type
         // (TODO: revisit this once I have universe-level metavariables working)
         const inType = this.inType ? this.inType.check(scopes) : Metavariable.fresh(new Universe(0), scopes);
-        const ev = inType.evaluate(scopes.vc);
-        const inputSort = ev.type(scopes.vc).whnf(scopes);
+        const ev = inType.evaluateIn(scopes);
+        const inputSort = ev.type(scopes).whnf(scopes);
         if(!(inputSort instanceof Universe)) {
             throw new Error(`Expected input type to be a type, but it was ${ev.toString()}`);
         }
@@ -631,10 +687,10 @@ class PiExpr extends Expression {
         let checked: Term | undefined;
         let failure: string | undefined;
         const success = scopes.mc.transaction(() => {
-            const domain = expected.inType.evaluate(scopes.vc);
+            const domain = expected.inType.evaluateIn(scopes);
             if(this.inType != undefined) {
-                const annotatedDomain = this.inType.check(scopes).evaluate(scopes.vc);
-                const domainSort = annotatedDomain.type(scopes.vc).whnf(scopes);
+                const annotatedDomain = this.inType.check(scopes).evaluateIn(scopes);
+                const domainSort = annotatedDomain.type(scopes).whnf(scopes);
                 if(!(domainSort instanceof Universe)) {
                     failure = `Expected input type to be a type, but it was ${annotatedDomain.toString()}`;
                     return false;
@@ -661,7 +717,6 @@ class PiExpr extends Expression {
         return checked;
     }
 }
-
 /** call a function on an argument and return the result */
 class Call extends Term {
     dependencies: ReadonlySet<symbol>;
@@ -684,10 +739,12 @@ class Call extends Term {
         // both applications reduced to other terms, so check them again
         return left.isDefEq(right, scopes);
     }
-    type(vc: ValueContext) {
-        const functionType = this.func.type(vc);
-        if(!(functionType instanceof PiType)) throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
-        return functionType.outType.apply(this.arg.evaluate(vc));
+    type(scopes: Scopes) {
+        const functionType = this.func.type(scopes).whnf(scopes);
+        if(!(functionType instanceof PiType)) {
+            throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
+        }
+        return functionType.outType.apply(this.arg.evaluate(scopes.vc), scopes);
     }
     evaluate(vc: ValueContext) {
         const func = this.func.evaluate(vc);
@@ -698,7 +755,7 @@ class Call extends Term {
     whnf(scopes: Scopes): Term {
         const func = this.func.whnf(scopes);
         if(func instanceof ClosedPi) {
-            const argument = this.arg.evaluate(scopes.vc);
+            const argument = this.arg.evaluateIn(scopes);
             const closure = func.closure();
             const env = closure.getEnv(argument);
             const body = closure.compute(env);
@@ -709,9 +766,8 @@ class Call extends Term {
     }
     normalize(scopes: Scopes) {
         const head = this.whnf(scopes);
-        if(head instanceof Call) {
-            return new Call(head.func.normalize(scopes), head.arg.normalize(scopes));
-        } else return head.normalize(scopes);
+        if(head instanceof Call) return new Call(head.func.normalize(scopes), head.arg.normalize(scopes));
+        else return head.normalize(scopes);
     }
     unifyInner(right: Term, scopes: Scopes) {
         return right instanceof Call && this.func.unify(right.func, scopes) && this.arg.unify(right.arg, scopes);
@@ -722,9 +778,52 @@ class CallExpr extends Expression {
     constructor(public func: Expression, public arg: Expression) { super(); }
     toString() { return `(${this.func.toString()}) (${this.arg.toString()})`; }
     check(scopes: Scopes) {
-        const func = this.func.check(scopes), ftype = func.type(scopes.vc).whnf(scopes);
-        if(!(ftype instanceof PiType)) throw new Error(`Expected to call a function, but it was ${func.toString()}`);
-        return new Call(func, this.arg.verify(scopes, ftype.inType));
+        let result: Term | undefined;
+        const success = scopes.mc.transaction(() => {
+            const func = this.func.check(scopes);
+            const functionType = CallExpr.provisionalPiType(func.type(scopes), scopes);
+            const arg = this.arg.verify(scopes, functionType.inType);
+            result = new Call(func, arg);
+            return true;
+        });
+        if(!success || result == undefined) throw new Error("Failed to check function application.");
+        return result;
+    }
+    static provisionalPiType(type: Term, scopes: Scopes): PiType {
+        const reduced = type.whnf(scopes);
+        if(reduced instanceof PiType) return reduced;
+        else if(!(reduced instanceof Metavariable)) throw new Error("Expected a function type for `provisionalPiType`.");
+        const metaScopes: Scopes = {tc: reduced.localTC, vc: reduced.localVC, mc: scopes.mc};
+        const expectedSort = reduced.expectedType.whnf(metaScopes);
+        if(!(expectedSort instanceof Universe)) {
+            throw new Error("Cannot infer a provisional function type (the metavariable's expected universe is not known)");
+        }
+        const resultSort = new Universe(expectedSort.level);
+        const domain = Metavariable.fresh(resultSort, metaScopes);
+        // introduce another binder for the codomain
+        const binder = new Name("arg");
+        const x = new Variable(binder, domain);
+        const familyType = new ClosedPiType(
+            binder,
+            domain,
+            new TypeClosure(binder, domain, _ => resultSort, metaScopes, {
+                dependencies: new Set(), freeVariables: new Set()
+            }),
+            metaScopes
+        );
+        const family = Metavariable.fresh(familyType, metaScopes);
+        const codomainBody = new Call(family, x);
+        const codomain = new TypeClosure(binder, family, env => codomainBody.evaluate(env.vc), metaScopes, codomainBody);
+        const provisional = new ClosedPiType(binder, domain, codomain, metaScopes);
+        // constrain the unknown type to be this Pi type
+        if(!reduced.tryUnify(provisional, scopes)) {
+            throw new Error("Could not constrain the unknown type to a function type");
+        }
+        const resolved = reduced.whnf(scopes);
+        if(!(resolved instanceof PiType)) {
+            throw new Error("Could not resolve the unknown type into a PiType");
+        }
+        return resolved;
     }
 }
 
@@ -839,7 +938,7 @@ const polymorphicIdentity = ((A, x) => new PiExpr(
     new UniverseExpr(1),
     new PiExpr(x, new IdExpr(A), new IdExpr(x))
 ))(new Name("A"), new Name("x")).check(scopes);
-const outerValue = polymorphicIdentity.evaluate(scopes.vc);
+const outerValue = polymorphicIdentity.evaluateIn(scopes);
 if(!(outerValue instanceof ClosedPi)) console.warn("test failed: polymorphic identity evaluates to ClosedPi");
 else console.info("test passed: polymorphic identity evaluates to ClosedPi");
 
@@ -884,7 +983,7 @@ const nestedFunction3 = new PiExpr(
 testDefEq("nested functions preserve alpha-equivalence", nestedFunction1, nestedFunction2, scopes, true);
 testDefEq("nested functions distinguish different captured binders", nestedFunction2, nestedFunction3, scopes, false);
 
-const capturedFunction = nestedFunction1.evaluate(scopes.vc);
+const capturedFunction = nestedFunction1.evaluateIn(scopes);
 
 // specialization!
 if(!(capturedFunction instanceof ClosedPi)) {
@@ -964,7 +1063,7 @@ if(!(evaluatedFunction instanceof ClosedPi)) {
 } else {
     console.info("test passed: evaluated function is a ClosedPi");
     test("ClosedPi evaluation preserves object identity", evaluatedFunction.evaluate() == evaluatedFunction);
-    test("ClosedPi preserves its original captured environment", evaluatedFunction.myCtx == originalVC);
+    test("ClosedPi preserves its original captured environment", evaluatedFunction.myScopes.vc == originalVC);
     // applying the function should still return C, not D.
     const functionResult = evaluatedFunction.closure().apply(replacementD.variable);
     test("ClosedPi applications use the original captured environment", functionResult instanceof Variable && functionResult.name.id == capturedC.variable.name.id);
@@ -977,7 +1076,7 @@ if(!(evaluatedFunctionType instanceof ClosedPiType)) {
 } else {
     console.info("test passed: evaluated function is a ClosedPi (part 2)");
     test("ClosedPiType evaluation preserves object identity", evaluatedFunctionType.evaluate() == evaluatedFunctionType);
-    test("ClosedPiType preserves its original captured environment", evaluatedFunctionType.myCtx == originalVC);
+    test("ClosedPiType preserves its original captured environment", evaluatedFunctionType.myScopes.vc == originalVC);
     const probe = new Variable(new Name("probe"), new Universe(0));
     const codomain = evaluatedFunctionType.outType.apply(probe);
     test("ClosedPiType codomain uses the original captured environment", codomain instanceof Variable && codomain.name.id == capturedC.variable.name.id);
@@ -995,17 +1094,17 @@ function isBetaNormal(term: Term, scopes: Scopes): boolean {
         if(func instanceof ClosedPi) return false;
         return isBetaNormal(term.func, scopes) && isBetaNormal(term.arg, scopes);
     } else if(term instanceof ClosedPiType) {
-        const baseCtx = term.myCtx;
+        const baseCtx = term.myScopes;
         const neutral = new Variable(term.binder, term.inType);
-        const env = term.outType.getEnv(neutral, baseCtx), codomain = term.outType.compute(env);
-        return isBetaNormal(term.inType, {...scopes, vc: baseCtx}) && isBetaNormal(codomain, {...scopes, vc: env});
+        const env = term.outType.getScopes(neutral, baseCtx), codomain = term.outType.compute(env);
+        return isBetaNormal(term.inType, {...scopes, vc: baseCtx.vc}) && isBetaNormal(codomain, {...scopes, vc: env.vc});
     } else if(term instanceof PiType) {
-        const baseCtx = term.outType.ctx;
+        const baseCtx = term.outType.scopes;
         const neutral = new Variable(term.binder, term.inType);
-        const env = term.outType.getEnv(neutral, baseCtx), codomain = term.outType.compute(env);
-        return isBetaNormal(term.inType, {...scopes, vc: baseCtx}) && isBetaNormal(codomain, {...scopes, vc: env});
+        const env = term.outType.getScopes(neutral, baseCtx), codomain = term.outType.compute(env);
+        return isBetaNormal(term.inType, {...scopes, vc: baseCtx.vc}) && isBetaNormal(codomain, {...scopes, vc: env.vc});
     } else if(term instanceof ClosedPi) {
-        const baseCtx = term.myCtx;
+        const baseCtx = term.myScopes.vc;
         const neutral = new Variable(term.binder, term.inType);
         const bodyCtx = baseCtx.extend(term.binder.id, neutral);
         return isBetaNormal(term.inType, {...scopes, vc: baseCtx}) && isBetaNormal(term.body, {...scopes, vc: bodyCtx});
@@ -1292,7 +1391,7 @@ test("application metavariable resolves to its argument", () => m2.whnf(aBinding
     aBinding2.variable, aBinding2.scopes
 ));
 
-const i = identity.check(scopes), identityType = i.type(scopes.vc);
+const i = identity.check(scopes), identityType = i.type(scopes);
 const f2 = Metavariable.fresh(identityType, scopes);
 test("function metavariable can be assigned", scopes.mc.assign(f2, i));
 const binding = bindNew(scopes, new Name("a"), new Universe(0));
@@ -1307,7 +1406,7 @@ interface InferenceResult { term: Term; type: Term;}
 function inferExpression(expression: Expression, scopes: Scopes): InferenceResult {
     const snapshot = scopes.mc.snapshot();
     try {
-        const term = expression.check(scopes), type = term.type(scopes.vc).whnf(scopes);
+        const term = expression.check(scopes), type = term.type(scopes).whnf(scopes);
         const unresolved = scopes.mc.findUnsolvedMetavariables([term, type]);
         if(unresolved.length) {
             const details = unresolved.map(meta => `${meta.toString()} : ${meta.expectedType.toString()}`).join(", ");
@@ -1346,9 +1445,46 @@ const expectedNatToNat = new PiTypeExpr(new Name("n"), new IdExpr(natName), new 
 const checkedIdentity = (y => new PiExpr(y, new IdExpr(y)))(new Name("y")).verify(zeroBinding.scopes, expectedNatToNat);
 test(
     "unannotated identity checks against Nat -> Nat",
-    checkedIdentity.type(zeroBinding.scopes.vc).isDefEq(expectedNatToNat, zeroBinding.scopes)
+    checkedIdentity.type(zeroBinding.scopes).isDefEq(expectedNatToNat, zeroBinding.scopes)
 );
 
 expectThrows("lambda body must match its expected codomain", () => {
     new PiExpr(new Name("bad"), new IdExpr(natName)).verify(zeroBinding.scopes, expectedNatToNat);
 });
+
+// testing `Call` refining metavariables
+const provisionalScopes: Scopes = {...scopes, mc: new MetaContext()};
+const nat = bindNew(provisionalScopes, new Name("Nat"), new Universe(0));
+const unknownFunctionType = Metavariable.fresh(new Universe(1), nat.scopes);
+const unknownFunction = bindNew(nat.scopes, new Name("f"), unknownFunctionType);
+const apple = new CallExpr(
+    new IdExpr(unknownFunction.variable.name),
+    new IdExpr(nat.variable.name)
+).check(unknownFunction.scopes);
+test(
+    "applying a function with an unknown type constrains its type",
+    unknownFunctionType.whnf(nat.scopes) instanceof PiType
+);
+const inferredFunctionType = unknownFunctionType.whnf(nat.scopes);
+test(
+    "provisional function domain is inferred from its argument",
+    inferredFunctionType instanceof PiType &&
+    inferredFunctionType.inType.whnf(nat.scopes).isDefEq(nat.variable.type(nat.scopes), nat.scopes)
+);
+test(
+    "provisional codomain retains its dependence on the argument",
+    apple.type(nat.scopes) instanceof Call
+);
+
+const rollbackScopes: Scopes = {...scopes, mc: new MetaContext()};
+const unknownType = Metavariable.fresh(new Universe(1), rollbackScopes);
+const toRollBack = bindNew(rollbackScopes, new Name("f"), unknownType);
+const invalidArgument = new CallExpr(new IdExpr(toRollBack.variable.name), new UniverseExpr(2));
+expectThrows(
+    "invalid application rolls back provisional function type",
+    () => invalidArgument.check(toRollBack.scopes)
+);
+test(
+    "failed application leaves function type unsolved",
+    unknownType.whnf(toRollBack.scopes) == unknownType
+);
