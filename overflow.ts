@@ -741,10 +741,9 @@ class Call extends Term {
     }
     type(scopes: Scopes) {
         const functionType = this.func.type(scopes).whnf(scopes);
-        if(!(functionType instanceof PiType)) {
-            throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
-        }
-        return functionType.outType.apply(this.arg.evaluate(scopes.vc), scopes);
+        if(!(functionType instanceof PiType)) throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
+        const capturedScopes: Scopes = {...functionType.outType.scopes, mc: scopes.mc};
+        return functionType.outType.apply(this.arg.evaluateIn(scopes), capturedScopes);
     }
     evaluate(vc: ValueContext) {
         const func = this.func.evaluate(vc);
@@ -827,6 +826,368 @@ class CallExpr extends Expression {
     }
 }
 
+// inductive types! these are seriously complicated!
+/** constructs term(s) based on provided scopes */
+type ScopedTermBuilder = (scopes: Scopes) => Term;
+type ConstructorIndexBuilder = (scopes: Scopes) => Term[];
+/** a type parameter of an inductive family */
+interface ParameterDefinition {
+    binder: Name;
+    type: ScopedTermBuilder;
+}
+/** an index of an inductive family (like the `n` in `Vec A n`) */
+interface IndexDefinition {
+    binder: Name;
+    type: ScopedTermBuilder;
+}
+/** a field that's part of a constructor definition */
+interface FieldDefinition {
+    binder: Name;
+    type: ScopedTermBuilder;
+}
+/** finally, the constructor definition itself */
+interface ConstructorDefinition {
+    name: Name;
+    fields: readonly FieldDefinition[];
+    resultIndices?: ConstructorIndexBuilder;
+}
+// a few helper functions for dealing with several terms at once
+function unionTermMetadata(terms: readonly Term[]): TermMetadata {
+    return {
+        dependencies: new Set(terms.flatMap(term => [...term.dependencies])),
+        freeVariables: new Set(terms.flatMap(term => [...term.freeVariables]))
+    };
+}
+function termsAreDefEq(left: readonly Term[], right: readonly Term[], scopes: Scopes) {
+    return left.length == right.length && left.every((term, i) => term.isDefEq(right[i]!, scopes));
+}
+function unifyTermArrays(left: readonly Term[], right: readonly Term[], scopes: Scopes) {
+    return left.length == right.length && left.every((term, i) => term.unify(right[i]!, scopes));
+}
+/** constructs a stack of `Pi`s */
+function buildPiTelescope(
+    entries: (ParameterDefinition | IndexDefinition | FieldDefinition)[],
+    scopes: Scopes,
+    finish: (args: readonly Term[], finalScopes: Scopes) => Term
+) {
+    const build = (index: number, args: readonly Term[], currentScopes: Scopes): Term => {
+        if(index == entries.length) return finish(args, currentScopes);
+        const entry = entries[index]!;
+        const domain = entry.type(currentScopes).evaluateIn(currentScopes);
+        if(!(domain.type(currentScopes).whnf(currentScopes) instanceof Universe)) {
+            throw new Error(`The type of ${entry.binder.name} is not itself a type: ${domain.toString()}`);
+        }
+        const variable = new Variable(entry.binder, domain);
+        const innerScopes = variable.addTo(currentScopes);
+        const body = build(index + 1, [...args, variable], innerScopes);
+        return new Pi(entry.binder, domain, body);
+    };
+    return build(0, [], scopes);
+}
+/** an inductive type, like `Vec A n` or `Bool` */
+class InductiveTypeValue extends Term {
+    readonly dependencies: ReadonlySet<symbol>;
+    readonly freeVariables: ReadonlySet<symbol>;
+    constructor(
+        public definition: InductiveDefinition,
+        public parameters: Term[] = [],
+        public indices: Term[] = []
+    ) {
+        super();
+        definition.assertArity(parameters, indices);
+        const metadata = unionTermMetadata([...parameters, ...indices]);
+        this.dependencies = metadata.dependencies;
+        this.freeVariables = metadata.freeVariables;
+    }
+    toString() {
+        const args = [...this.parameters, ...this.indices];
+        return args.length
+            ? `${this.definition.name.name} ${args.map(argument => argument.toString()).join(" ")}`
+            : this.definition.name.name;
+    }
+    type() { return new Universe(this.definition.universeLevel); }
+    evaluate(vc: ValueContext) {
+        const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
+        const indices = this.indices.map(index => index.evaluate(vc));
+        return parameters.every((term, i) => term == this.parameters[i]) &&
+            indices.every((term, i) => term == this.indices[i])
+            ? this
+            : new InductiveTypeValue(this.definition, parameters, indices);
+    }
+    evaluateIn(scopes: Scopes) {
+        const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
+        const indices = this.indices.map(index => index.evaluateIn(scopes));
+        return parameters.every((term, i) => term == this.parameters[i]) &&
+            indices.every((term, i) => term == this.indices[i])
+            ? this
+            : new InductiveTypeValue(this.definition, parameters, indices);
+    }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(left != this || right != other) return left.isDefEq(right, scopes);
+        return right instanceof InductiveTypeValue &&
+            this.definition == right.definition &&
+            termsAreDefEq(this.parameters, right.parameters, scopes) &&
+            termsAreDefEq(this.indices, right.indices, scopes);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        return right instanceof InductiveTypeValue &&
+            this.definition == right.definition &&
+            unifyTermArrays(this.parameters, right.parameters, scopes) &&
+            unifyTermArrays(this.indices, right.indices, scopes);
+    }
+    normalize(scopes: Scopes) {
+        const parameters = this.parameters.map(parameter => parameter.normalize(scopes));
+        const indices = this.indices.map(index => index.normalize(scopes));
+        return parameters.every((term, i) => term == this.parameters[i]) &&
+            indices.every((term, i) => term == this.indices[i])
+            ? this
+            : new InductiveTypeValue(this.definition, parameters, indices);
+    }
+}
+
+/** a complete object! */
+class Inductive extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(
+        public definition: InductiveDefinition,
+        public constructorDefinition: ConstructorDefinition,
+        public parameters: Term[],
+        public fields: Term[],
+        public resultIndices: Term[]
+    ) {
+        super();
+        if(!definition.constructors.includes(constructorDefinition)) {
+            throw new Error(`Constructor ${constructorDefinition.name.name} does not belong to ${definition.name.name}`);
+        }
+        definition.assertArity(parameters, resultIndices);
+        if(fields.length != constructorDefinition.fields.length) {
+            throw new Error(`Constructor ${constructorDefinition.name.name} expects ${constructorDefinition.fields.length} fields, got ${fields.length}`);
+        }
+        const metadata = unionTermMetadata([...parameters, ...fields, ...resultIndices]);
+        this.dependencies = metadata.dependencies;
+        this.freeVariables = metadata.freeVariables;
+    }
+    toString() {
+        const args = [...this.parameters, ...this.fields];
+        return args.length
+            ? `${this.constructorDefinition.name.name}(${args.map(argument => argument.toString()).join(", ")})`
+            : this.constructorDefinition.name.name;
+    }
+    type(scopes: Scopes) {
+        return new InductiveTypeValue(
+            this.definition,
+            this.parameters.map(parameter => parameter.evaluateIn(scopes)),
+            this.resultIndices.map(index => index.evaluateIn(scopes))
+        );
+    }
+    evaluate(vc: ValueContext) {
+        const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
+        const fields = this.fields.map(field => field.evaluate(vc));
+        const resultIndices = this.resultIndices.map(index => index.evaluate(vc));
+        return parameters.every((term, i) => term == this.parameters[i]) &&
+            fields.every((term, i) => term == this.fields[i]) &&
+            resultIndices.every((term, i) => term == this.resultIndices[i])
+            ? this
+            : new Inductive(this.definition, this.constructorDefinition, parameters, fields, resultIndices);
+    }
+    evaluateIn(scopes: Scopes) {
+        const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
+        const fields = this.fields.map(field => field.evaluateIn(scopes));
+        const resultIndices = this.resultIndices.map(index => index.evaluateIn(scopes));
+        return parameters.every((term, i) => term == this.parameters[i]) &&
+            fields.every((term, i) => term == this.fields[i]) &&
+            resultIndices.every((term, i) => term == this.resultIndices[i])
+            ? this
+            : new Inductive(this.definition, this.constructorDefinition, parameters, fields, resultIndices);
+    }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(left != this || right != other) return left.isDefEq(right, scopes);
+        return right instanceof Inductive &&
+            this.definition == right.definition &&
+            this.constructorDefinition == right.constructorDefinition &&
+            termsAreDefEq(this.parameters, right.parameters, scopes) &&
+            termsAreDefEq(this.fields, right.fields, scopes) &&
+            termsAreDefEq(this.resultIndices, right.resultIndices, scopes);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        return right instanceof Inductive &&
+            this.definition == right.definition &&
+            this.constructorDefinition == right.constructorDefinition &&
+            unifyTermArrays(this.parameters, right.parameters, scopes) &&
+            unifyTermArrays(this.fields, right.fields, scopes) &&
+            unifyTermArrays(this.resultIndices, right.resultIndices, scopes);
+    }
+    normalize(scopes: Scopes) {
+        const parameters = this.parameters.map(parameter => parameter.normalize(scopes));
+        const fields = this.fields.map(field => field.normalize(scopes));
+        const resultIndices = this.resultIndices.map(index => index.normalize(scopes));
+        return parameters.every((term, i) => term == this.parameters[i]) &&
+            fields.every((term, i) => term == this.fields[i]) &&
+            resultIndices.every((term, i) => term == this.resultIndices[i])
+            ? this
+            : new Inductive(this.definition, this.constructorDefinition, parameters, fields, resultIndices);
+    }
+}
+
+/** inductive definitions are the first structure I've made that isn't an "expression". so, they don't get
+"evaluated" exactly... instead, they get "installed" into a scope. */
+interface InstalledInductiveDefinition {
+    readonly definition: InductiveDefinition;
+    readonly scopes: Scopes;
+    readonly familyTerm: Term;
+    readonly familyType: Term;
+    readonly constructorTerms: ReadonlyMap<symbol, Term>;
+    readonly constructorTypes: ReadonlyMap<symbol, Term>;
+}
+class InductiveDefinition {
+    constructor(
+        public name: Name,
+        public universeLevel: number, // eventually this will be paramaterized maybe?
+        public parameters: readonly ParameterDefinition[],
+        public indices: readonly IndexDefinition[],
+        public constructors: readonly ConstructorDefinition[]
+    ) {
+        const constructorIds = new Set<symbol>();
+        for(const constructor of constructors) {
+            if(constructor.name.id == name.id) {
+                throw new Error(`Constructor ${constructor.name.name} cannot have the same identity as its family`);
+            }
+            if(constructorIds.has(constructor.name.id)) {
+                throw new Error(`Duplicate constructor name ${constructor.name.name} in ${name.name}`);
+            }
+            constructorIds.add(constructor.name.id);
+        }
+        this.assertDistinctBinders([...parameters, ...indices], `${name.name} family`);
+        for(const constructor of constructors) {
+            this.assertDistinctBinders([...parameters, ...constructor.fields], `${constructor.name.name} constructor`);
+            if(constructor.resultIndices == undefined && indices.length > 0) {
+                throw new Error(`Indexed constructor ${constructor.name.name} must provide resultIndices`);
+            }
+        }
+    }
+    /** throws errors if a duplicate binder is found */
+    assertDistinctBinders(
+        entries: (ParameterDefinition | IndexDefinition | FieldDefinition)[],
+        description: string
+    ) {
+        const seen = new Set<symbol>();
+        for(const entry of entries) {
+            if(seen.has(entry.binder.id)) throw new Error(`Binder ${entry.binder.name} is reused in ${description}`);
+            seen.add(entry.binder.id);
+        }
+    }
+    /** throws errors if the length of provided lists is wrong */
+    assertArity(parameters: Term[], indices: Term[]) {
+        if(parameters.length != this.parameters.length) {
+            throw new Error(`${this.name.name} expects ${this.parameters.length} parameters, got ${parameters.length}`);
+        }
+        if(indices.length != this.indices.length) {
+            throw new Error(`${this.name.name} expects ${this.indices.length} indices, got ${indices.length}`);
+        }
+    }
+    familyTerm(scopes: Scopes): Term {
+        const entries = [...this.parameters, ...this.indices];
+        return buildPiTelescope(entries, scopes, (args) => {
+            const parameterValues = args.slice(0, this.parameters.length);
+            const indexValues = args.slice(this.parameters.length);
+            return new InductiveTypeValue(this, parameterValues, indexValues);
+        });
+    }
+    private checkedResultIndices(
+        constructor: ConstructorDefinition,
+        parameterValues: Term[],
+        proposedIndices: Term[],
+        fieldScopes: Scopes
+    ): Term[] {
+        this.assertArity(parameterValues, proposedIndices);
+        let indexScopes = fieldScopes;
+        const checked: Term[] = [];
+
+        for(let i = 0; i < this.indices.length; i++) {
+            const indexDefinition = this.indices[i]!;
+            const expectedIndexType = indexDefinition.type(indexScopes).evaluateIn(indexScopes);
+            const expectedSort = expectedIndexType.type(indexScopes).whnf(indexScopes);
+            if(!(expectedSort instanceof Universe)) {
+                throw new Error(`Index ${indexDefinition.binder.name} of ${this.name.name} does not have a type`);
+            }
+
+            const indexValue = proposedIndices[i]!.evaluateIn(indexScopes);
+            const actualIndexType = indexValue.type(indexScopes).whnf(indexScopes);
+            if(!actualIndexType.isDefEq(expectedIndexType, indexScopes)) {
+                throw new Error(
+                    `Constructor ${constructor.name.name} produces an invalid ${indexDefinition.binder.name} index: ` +
+                    `expected ${expectedIndexType.toString()}, got ${actualIndexType.toString()}`
+                );
+            }
+
+            checked.push(indexValue);
+            indexScopes = {
+                ...indexScopes,
+                tc: indexScopes.tc.extend(indexDefinition.binder.id, expectedIndexType),
+                vc: indexScopes.vc.extend(indexDefinition.binder.id, indexValue)
+            };
+        }
+
+        return checked;
+    }
+    construct(constructor: ConstructorDefinition, scopes: Scopes): Term {
+        if(!this.constructors.includes(constructor)) {
+            throw new Error(`Constructor ${constructor.name.name} does not belong to ${this.name.name}`);
+        }
+        const entries = [...this.parameters, ...constructor.fields];
+        return buildPiTelescope(entries, scopes, (args, finalScopes) => {
+            const parameterValues = args.slice(0, this.parameters.length);
+            const fieldValues = args.slice(this.parameters.length);
+            const proposedIndices = constructor.resultIndices?.(finalScopes) ?? [];
+            const resultIndices = this.checkedResultIndices(
+                constructor,
+                parameterValues,
+                proposedIndices,
+                finalScopes
+            );
+            return new Inductive(this, constructor, parameterValues, fieldValues, resultIndices);
+        });
+    }
+    /** register all relevant data into the given scope */
+    install(scopes: Scopes): InstalledInductiveDefinition {
+        if(scopes.tc.has(this.name.id)) throw new Error(`Name ${this.name.name} is already defined`);
+        for(const constructor of this.constructors) {
+            if(scopes.tc.has(constructor.name.id)) throw new Error(`Name ${constructor.name.name} is already defined`);
+        }
+        const familyTerm = this.familyTerm(scopes);
+        const familyType = familyTerm.type(scopes);
+        let currentScopes: Scopes = {
+            ...scopes,
+            tc: scopes.tc.extend(this.name.id, familyType),
+            vc: scopes.vc.extend(this.name.id, familyTerm)
+        };
+        const constructorTerms = new Map<symbol, Term>(), constructorTypes = new Map<symbol, Term>();
+        for(const constructor of this.constructors) {
+            const constructorTerm = this.construct(constructor, currentScopes);
+            const constructorType = constructorTerm.type(currentScopes);
+            constructorTerms.set(constructor.name.id, constructorTerm);
+            constructorTypes.set(constructor.name.id, constructorType);
+            currentScopes = {
+                ...currentScopes,
+                tc: currentScopes.tc.extend(constructor.name.id, constructorType),
+                vc: currentScopes.vc.extend(constructor.name.id, constructorTerm)
+            };
+        }
+        return {
+            definition: this,
+            scopes: currentScopes,
+            familyTerm,
+            familyType,
+            constructorTerms,
+            constructorTypes
+        };
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // let's run some tests!!! (why are there so many)
 const scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
 
@@ -1441,7 +1802,6 @@ expectThrows("standalone unannotated identity is underconstrained", () => {
 });
 
 const expectedNatToNat = new PiTypeExpr(new Name("n"), new IdExpr(natName), new IdExpr(natName)).check(zeroBinding.scopes);
-
 const checkedIdentity = (y => new PiExpr(y, new IdExpr(y)))(new Name("y")).verify(zeroBinding.scopes, expectedNatToNat);
 test(
     "unannotated identity checks against Nat -> Nat",
@@ -1454,26 +1814,26 @@ expectThrows("lambda body must match its expected codomain", () => {
 
 // testing `Call` refining metavariables
 const provisionalScopes: Scopes = {...scopes, mc: new MetaContext()};
-const nat = bindNew(provisionalScopes, new Name("Nat"), new Universe(0));
-const unknownFunctionType = Metavariable.fresh(new Universe(1), nat.scopes);
-const unknownFunction = bindNew(nat.scopes, new Name("f"), unknownFunctionType);
+const blah = bindNew(provisionalScopes, new Name("blah"), new Universe(0));
+const unknownFunctionType = Metavariable.fresh(new Universe(1), blah.scopes);
+const unknownFunction = bindNew(blah.scopes, new Name("f"), unknownFunctionType);
 const apple = new CallExpr(
     new IdExpr(unknownFunction.variable.name),
-    new IdExpr(nat.variable.name)
+    new IdExpr(blah.variable.name)
 ).check(unknownFunction.scopes);
 test(
     "applying a function with an unknown type constrains its type",
-    unknownFunctionType.whnf(nat.scopes) instanceof PiType
+    unknownFunctionType.whnf(blah.scopes) instanceof PiType
 );
-const inferredFunctionType = unknownFunctionType.whnf(nat.scopes);
+const inferredFunctionType = unknownFunctionType.whnf(blah.scopes);
 test(
     "provisional function domain is inferred from its argument",
     inferredFunctionType instanceof PiType &&
-    inferredFunctionType.inType.whnf(nat.scopes).isDefEq(nat.variable.type(nat.scopes), nat.scopes)
+    inferredFunctionType.inType.whnf(blah.scopes).isDefEq(blah.variable.type(blah.scopes), blah.scopes)
 );
 test(
     "provisional codomain retains its dependence on the argument",
-    apple.type(nat.scopes) instanceof Call
+    apple.type(blah.scopes) instanceof Call
 );
 
 const rollbackScopes: Scopes = {...scopes, mc: new MetaContext()};
@@ -1488,3 +1848,221 @@ test(
     "failed application leaves function type unsolved",
     unknownType.whnf(toRollBack.scopes) == unknownType
 );
+
+// inductive types, oh my...
+// first I'll try writing a really simple inductive type, then work my way up from there
+const falseCons: ConstructorDefinition = {name: new Name("false"), fields: []};
+const trueCons: ConstructorDefinition = {name: new Name("true"), fields: []};
+const boolDefinition = new InductiveDefinition(
+    new Name("Bool"), 0,
+    [], // `Bool` doesn't take any (type) parameters
+    [], // nor does it have any index data
+    [falseCons, trueCons]
+);
+// add it to the scope
+const boolInfo = boolDefinition.install(scopes);
+// try constructing some objects
+const _false = new IdExpr(falseCons.name).check(boolInfo.scopes);
+const alsoFalse = new IdExpr(falseCons.name).check(boolInfo.scopes);
+const _true = new IdExpr(trueCons.name).check(boolInfo.scopes);
+test("constructing a basic inductive type works", _false.type(boolInfo.scopes) instanceof InductiveTypeValue);
+testDefEq("identical objects are definitionally equal", _false, alsoFalse, boolInfo.scopes, true);
+testDefEq("different objects are not definitionally equal", _false, _true, boolInfo.scopes, false);
+
+// next up: numbers
+const zeroCons: ConstructorDefinition = {name: new Name("zero"), fields: []};
+const succCons: ConstructorDefinition = {name: new Name("succ"), fields: [{
+    binder: new Name("predecessor"),
+    type: _ => new InductiveTypeValue(natDefinition, [], [])
+}]};
+const natDefinition = new InductiveDefinition(
+    new Name("Nat"), 0,
+    [], // `Nat` doesn't take any type parameters
+    [], // nor does it have any index data
+    [zeroCons, succCons]
+);
+const natInfo = natDefinition.install(boolInfo.scopes), natType = new InductiveTypeValue(natDefinition, [], []);
+// construct the 0 value directly
+const zero = new Inductive(
+    natDefinition,
+    zeroCons,
+    [], // no type parameters
+    [], // no fields
+    [] // no resulting index data
+);
+// helper to construct a successor directly. doing `new ConstructorValue` is technically a bit unsafe but it works
+function successor(predecessor: Term) {
+    return new Inductive(natDefinition, succCons, [], [predecessor], []);
+}
+const zeroExpr = new IdExpr(zeroCons.name);
+const oneExpr = new CallExpr(new IdExpr(succCons.name), zeroExpr);
+const checkedOne = oneExpr.check(natInfo.scopes);
+test(
+    "generated successor constructor produces a ConstructorValue",
+    checkedOne.whnf(natInfo.scopes) instanceof Inductive
+);
+test(
+    "generated successor constructor rejects Bool",
+    () => {
+        try {
+            new CallExpr(new IdExpr(succCons.name), new IdExpr(trueCons.name)).check(natInfo.scopes);
+            return false;
+        } catch {
+            return true;
+        }
+    }
+);
+test("constructing 1 works", successor(zero).type(natInfo.scopes) instanceof InductiveTypeValue);
+testDefEq("1 = 1 definitionally", successor(zero), successor(zero), natInfo.scopes, true);
+testDefEq("1 =/= 0 definitionally", successor(zero), zero, natInfo.scopes, false);
+
+/** testing helper: read a bound variable/value from the value context */
+function scopedValue(scopes: Scopes, name: Name): Term {
+    const value = scopes.vc.get(name.id);
+    if(value == undefined) throw new Error(`Expected ${name.name} to be in scope`);
+    return value;
+}
+
+const optionParameterName = new Name("A");
+const noneCons: ConstructorDefinition = {name: new Name("none"), fields: []};
+const someCons: ConstructorDefinition = {name: new Name("some"), fields: [{
+    binder: new Name("value"),
+    type: s => scopedValue(s, optionParameterName)
+}]};
+const optionDefinition = new InductiveDefinition(
+    new Name("Option"),
+    0,
+    [{binder: optionParameterName, type: _ => new Universe(0)}], // woah, a parameter
+    [],
+    [noneCons, someCons]
+);
+const optionInfo = optionDefinition.install(natInfo.scopes);
+const optionScopes = optionInfo.scopes;
+// `Option.none(Nat)`
+const noneNatTerm = new CallExpr(new IdExpr(noneCons.name), new IdExpr(natDefinition.name)).check(optionScopes);
+// `Option.some(Nat)`
+const someNatTerm = new CallExpr(
+    new CallExpr(new IdExpr(someCons.name), new IdExpr(natDefinition.name)),
+    new IdExpr(zeroCons.name)
+).check(optionScopes);
+test("non-indexed inductive type family can be constructed", () => {
+    const family = new CallExpr(new IdExpr(optionDefinition.name), new IdExpr(natDefinition.name)).check(optionScopes).whnf(optionScopes);
+    return family instanceof InductiveTypeValue &&
+        family.definition == optionDefinition &&
+        family.parameters[0]!.isDefEq(natInfo.familyTerm, optionScopes) &&
+        family.indices.length == 0;
+});
+test("none<Nat> has the right type", () =>
+    noneNatTerm.whnf(optionScopes) instanceof Inductive &&
+    noneNatTerm.type(optionScopes).isDefEq(
+        new InductiveTypeValue(optionDefinition, [natType], []),
+        optionScopes
+    )
+);
+test("some<Nat> 0 has the right type", () =>
+    someNatTerm.whnf(optionScopes) instanceof Inductive &&
+    someNatTerm.type(optionScopes).isDefEq(new InductiveTypeValue(optionDefinition, [natType], []), optionScopes)
+);
+testDefEq("constructor values distinguish different fields", someNatTerm, new CallExpr(
+    new CallExpr(new IdExpr(someCons.name), new IdExpr(natDefinition.name)),
+    new CallExpr(new IdExpr(succCons.name), new IdExpr(zeroCons.name))
+).check(optionScopes), optionScopes, false);
+
+// final boss: index parameters
+const vecParameterName = new Name("A");
+const vecIndexName = new Name("length");
+const vecConsLengthName = new Name("n");
+const nilCons: ConstructorDefinition = {
+    name: new Name("nil"),
+    fields: [],
+    resultIndices: _ => [zero]
+};
+const headCons: ConstructorDefinition = {
+    name: new Name("cons"),
+    fields: [
+        {binder: vecConsLengthName, type: _ => natType},
+        {binder: new Name("head"), type: innerScopes => scopedValue(innerScopes, vecParameterName)},
+        {binder: new Name("tail"), type: innerScopes => new InductiveTypeValue(
+            vecDefinition,
+            [scopedValue(innerScopes, vecParameterName)],
+            [scopedValue(innerScopes, vecConsLengthName)]
+        )}
+    ],
+    resultIndices: innerScopes => [successor(scopedValue(innerScopes, vecConsLengthName))]
+};
+const vecDefinition = new InductiveDefinition(
+    new Name("Vec"),
+    0,
+    [{binder: vecParameterName, type: _ => new Universe(0)}],
+    [{binder: vecIndexName, type: _ => natType}],
+    [nilCons, headCons]
+);
+const installedVec = vecDefinition.install(natInfo.scopes);
+const vecScopes = installedVec.scopes;
+const vecName = vecDefinition.name;
+const vecNilExpr = new CallExpr(new IdExpr(nilCons.name), new IdExpr(natDefinition.name));
+const vecNilTerm = vecNilExpr.check(vecScopes);
+const vecConsExpr = new CallExpr(
+    new CallExpr(
+        new CallExpr(
+            new CallExpr(new IdExpr(headCons.name), new IdExpr(natDefinition.name)),
+            new IdExpr(zeroCons.name)
+        ),
+        new IdExpr(zeroCons.name)
+    ),
+    vecNilExpr
+);
+const vecConsTerm = vecConsExpr.check(vecScopes);
+const expectedVecLengthOne = new InductiveTypeValue(
+    vecDefinition,
+    [natType],
+    [successor(zero)]
+);
+test("indexed inductive family installs its parameterized indexed type", () => {
+    const family = new CallExpr(
+        new CallExpr(new IdExpr(vecName), new IdExpr(natDefinition.name)),
+        new IdExpr(zeroCons.name)
+    ).check(vecScopes).whnf(vecScopes);
+    return family instanceof InductiveTypeValue &&
+        family.definition == vecDefinition &&
+        family.parameters[0]!.isDefEq(natType, vecScopes) &&
+        family.indices[0]!.isDefEq(zero, vecScopes);
+});
+test("Vec.nil produces a ConstructorValue", vecNilTerm.whnf(vecScopes) instanceof Inductive);
+test("Vec.cons computes its indexed result type", vecConsTerm.type(vecScopes).isDefEq(expectedVecLengthOne, vecScopes));
+test("Vec.cons retains its supplied fields", () => {
+    const value = vecConsTerm.whnf(vecScopes);
+    return value instanceof Inductive &&
+        value.definition == vecDefinition &&
+        value.constructorDefinition.name == headCons.name &&
+        value.parameters.length == 1 &&
+        value.fields.length == 3 &&
+        value.fields[1]!.isDefEq(zero, vecScopes) &&
+        value.fields[2]!.whnf(vecScopes) instanceof Inductive;
+});
+test("constructor values normalize recursively", () => {
+    const normalized = vecConsTerm.normalize(vecScopes);
+    return normalized instanceof Inductive && normalized.type(vecScopes).isDefEq(expectedVecLengthOne, vecScopes);
+});
+testDefEq("constructor values preserve constructor identity", vecNilTerm, vecNilExpr.check(vecScopes), vecScopes, true);
+testDefEq("different constructors are distinct", vecNilTerm, vecConsTerm, vecScopes, false);
+expectThrows("constructor checks dependent field types", () => new CallExpr(
+    new CallExpr(
+        new CallExpr(
+            new CallExpr(new IdExpr(headCons.name), new IdExpr(natDefinition.name)),
+            new IdExpr(zeroCons.name)
+        ),
+        new IdExpr(_true.name)
+    ),
+    vecNilExpr
+).check(vecScopes));
+expectThrows("generic constructor rejects invalid result index declarations", () => {
+    const badIndexed = new InductiveDefinition(
+        new Name("BadIndex"),
+        0,
+        [],
+        [{binder: new Name("i"), type: _ => natType}],
+        [{name: new Name("badIndexCtor"), fields: [], resultIndices: _ => [new Universe(0)]}]
+    );
+    badIndexed.install(vecScopes); // this shouldn't work
+});
