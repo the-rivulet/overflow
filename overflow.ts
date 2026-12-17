@@ -1,4 +1,4 @@
-console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.2.0`);
+console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.3.0`);
 
 /** names. every name stores a string (for me to read) and a symbol (for programs to read).
 the symbols are useful when I want to avoid accidentally causing name collisions. */
@@ -24,11 +24,16 @@ abstract class Expression {
         return checked;
     }
 }
+
 /** terms, one of the fundamental part of the language. they're analogous to `Expression`s but they each come
 with a type as well. the type has to be lazily evaluated, because EVERYTHING has a type, going on and on
 infinitely without any base case... */
 abstract class Term {
     abstract toString(): string;
+    /** which metavariables this term depends on (used for cycle detection, and maybe other stuff in the future) */
+    abstract dependencies: ReadonlySet<symbol>;
+    /** which regular variables this term depends on (also used for cycle detection, and maybe other stuff in the future) */
+    abstract freeVariables: ReadonlySet<symbol>;
     /** returns `true` if this is definitionally equal to `other` */
     abstract isDefEq(other: Term, scopes: Scopes): boolean;
     /** determines the type of this value */
@@ -36,22 +41,45 @@ abstract class Term {
     /** evaluates this term. this may be non-pure. by default it does nothing... */
     evaluate(vc: ValueContext): Term { return this; }
     /** turns this term into "weak head normal form", basically `evaluate` but it does a little more work */
-    whnf(vc: ValueContext, resolving = new Set<symbol>()) { return this.evaluate(vc); }
-    /** "normalizes" this term. this does even more work than `whnf`. you might be wondering what
-    all of these different normalization levels are for... they're going to be useful when metavariables
-    and things like that get involved */
-    normalize(vc: ValueContext) { return this.whnf(vc); }
+    whnf(scopes: Scopes): Term {
+        const evaluated = this.evaluate(scopes.vc);
+        if(evaluated == this) return this; // `evaluate` made no progress
+        return evaluated.whnf(scopes);
+    }
+    /** ok, now REALLY normalize it. one step up from `whnf` */
+    normalize(scopes: Scopes): Term {
+        const head = this.whnf(scopes);
+        if(head == this) return this; // `whnf` made no progress
+        return head.normalize(scopes);
+    }
+    unifyInner(right: Term, scopes: Scopes) { return this.isDefEq(right, scopes); }
+    unify(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        // if they're already definitionally equal, no work is necessary
+        if (left == right || left.isDefEq(right, scopes)) return true;
+        // metavariables are weird so they get their own section.
+        if(left instanceof Metavariable && right instanceof Metavariable && left.name.id == right.name.id) return true;
+        if(left instanceof Metavariable && scopes.mc.assign(left, right)) return true;
+        if(right instanceof Metavariable && scopes.mc.assign(right, left)) return true;
+        // otherwise, call this term's specialized `unifyInner`
+        return this.unifyInner(other, scopes);
+    }
+    tryUnify(other: Term, scopes: Scopes) {
+        return scopes.mc.transaction(() => this.unify(other, scopes));
+    }
 }
 
 /** the universe type is special. it represents the "type of types". it turns out that it can't be its own
 type, because that would cause Girard's paradox. however, since the universe level system is somewhat of its
 own thing, I'll come back to it later. TODO: this. */
 class Universe extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
     /** TODO: make a better system to handle universe levels (universe level metavariables, etc etc) */
-    constructor(public level = 0) { super(); }
+    constructor(public level = 0) { super(); this.dependencies = new Set(); this.freeVariables = new Set(); }
     toString() { return "Type " + this.level; }
     isDefEq(other: Term, scopes: Scopes) {
-        const left = this.whnf(scopes.vc), right = other.whnf(scopes.vc);
+        const left = this.whnf(scopes), right = other.whnf(scopes);
         return left instanceof Universe && right instanceof Universe && left.level == right.level;
     }
     type() { return new Universe(this.level + 1); }
@@ -67,29 +95,101 @@ class UniverseExpr extends Expression {
 /** the type context stores variables and their assigned types. */
 class TypeContext {
     constructor(public map: Map<symbol, Term> = new Map(), public parent?: TypeContext) {}
-    get(id: symbol): Term | undefined {
-        return this.map.get(id) ?? this.parent?.get(id);
+    get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    has(id: symbol) { return this.get(id) != undefined; }
+    extend(id: symbol, type: Term) { return new TypeContext(new Map([[id, type]]), this); }
+    ids(): Set<symbol> {
+        const result = this.parent?.ids() ?? new Set<symbol>();
+        for(const id of this.map.keys()) result.add(id);
+        return result;
     }
-    extend(id: symbol, type: Term) {
-        return new TypeContext(new Map([[id, type]]), this);
+    containsContext(other: TypeContext) {
+        return [...other.ids()].every(id => this.has(id));
     }
 }
 /** the value context stores variables and their assigned values (if those are known). yes, I realize that it
 looks exactly like `TypeContext`... trust me, they're different in some way, maybe. */
 class ValueContext {
     constructor(public map: Map<symbol, Term> = new Map(), public parent?: ValueContext) {}
-    get(id: symbol): Term | undefined {
-        return this.map.get(id) ?? this.parent?.get(id);
-    }
-    extend(id: symbol, value: Term) {
-        return new ValueContext(new Map([[id, value]]), this);
-    }
+    get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    extend(id: symbol, value: Term) { return new ValueContext(new Map([[id, value]]), this); }
 }
 /** the meta context stores metavariables' assigned values (if they have them). */
 class MetaContext {
-    /** TODO: deal with metavariables */
-    constructor(public map: Map<symbol, Term> = new Map()) {}
+    private map = new Map<symbol, Term>();
+    private dependencies = new Map<symbol, Set<symbol>>();
+    private declarations = new Map<symbol, Metavariable>();
+    register(meta: Metavariable) {
+        const id = meta.name.id;
+        if(this.declarations.has(id)) throw new Error(`Metavariable ${meta.toString()} is already registered`);
+        this.declarations.set(id, meta);
+        this.dependencies.set(id, new Set());
+    }
+    get(id: symbol) { return this.map.get(id); }
+    getDeclaration(id: symbol) { return this.declarations.get(id); }
+    dependsOn(start: symbol, target: symbol, visited = new Set<symbol>()): boolean {
+        if(start == target) return true;
+        if(visited.has(start)) return false;
+        visited.add(start);
+        return (this.dependencies.get(start)?.values() ?? []).some(d => this.dependsOn(d, target, visited));
+    }
+    /** determines whether an assignment is valid without actually doing it */
+    canAssign(meta: Metavariable, solution: Term) {
+        const id = meta.name.id;
+        if(this.declarations.get(id) != meta) return false;
+        if(this.map.has(id)) return false;
+        if(solution.freeVariables.values().some(vid => !meta.localTC.has(vid))) return false;
+        for (const dependency of solution.dependencies) {
+            const dependencyMeta = this.declarations.get(dependency);
+            if(this.dependsOn(dependency, id)) return false;
+            else if(dependencyMeta == undefined) return false;
+            else if(!meta.localTC.containsContext(dependencyMeta.localTC)) return false;
+        }
+        const actualType = solution.type(meta.localVC);
+        const expectedType = meta.expectedType.evaluate(meta.localVC);
+        const localScopes: Scopes = {tc: meta.localTC, vc: meta.localVC, mc: this};
+        return actualType.isDefEq(expectedType, localScopes);
+    }
+    /** commits a new assignment if it is valid, returns `false` if not */
+    assign(meta: Metavariable, solution: Term) {
+        const id = meta.name.id;
+        if(!this.canAssign(meta, solution)) { return false; }
+        this.map.set(id, solution);
+        this.dependencies.set(id, new Set(solution.dependencies));
+        return true;
+    }
+    /** save a copy of this `MetaContext` to be restored later in case of failure */
+    snapshot(): MetaSnapshot {
+        return {
+            solutions: new Map(this.map),
+            dependencies: new Map([...this.dependencies].map(([id, deps]) => [id, new Set(deps)]))
+        };
+    }
+    /** restore the earlier snapshot */
+    restore(snapshot: MetaSnapshot) {
+        this.map = new Map(snapshot.solutions);
+        this.dependencies = new Map([...snapshot.dependencies].map(([id, deps]) => [id, new Set(deps)]));
+    }
+    /** combination of `snapshot` and `restore`. calls a function, undoing its changes if it returns
+    `false` or an error */
+    transaction(action: () => boolean): boolean {
+        const before = this.snapshot();
+        try {
+            const result = action();
+            if (!result) this.restore(before);
+            return result;
+        } catch(error) {
+            this.restore(before);
+            throw error;
+        }
+    }
 }
+/** sometimes the `MetaContext` needs to be reverted to its previous state after a partial assignment */
+interface MetaSnapshot {
+    solutions: Map<symbol, Term>;
+    dependencies: Map<symbol, Set<symbol>>;
+}
+
 /** all scopes combined into one! the ultimate scope! */
 interface Scopes { tc: TypeContext; vc: ValueContext; mc: MetaContext; }
 
@@ -97,19 +197,49 @@ interface Scopes { tc: TypeContext; vc: ValueContext; mc: MetaContext; }
 metavariables hold the `Environment` in which they were defined, because they can only reference
 those. wouldn't want something to go out of scope before it gets resolved... */
 class Metavariable extends Term {
-    /** TODO: does this need to store more than just the `TypeContext`? */
-    constructor(public name: Name, public expectedType: Term, public localEnv: TypeContext) { super(); }
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public name: Name, public expectedType: Term, public localTC: TypeContext, public localVC: ValueContext) {
+        super();
+        this.dependencies = new Set([this.name.id, ...this.expectedType.dependencies]);
+        this.freeVariables = new Set(this.expectedType.freeVariables);
+    }
     toString() { return "?" + this.name.name; }
     isDefEq(other: Term) { return other instanceof Metavariable && this.name.id == other.name.id; }
     type() { return this.expectedType; }
+    whnf(scopes: Scopes) {
+        const id = this.name.id, solution = scopes.mc.get(id);
+        if(solution == undefined) return this;
+        const declaration = scopes.mc.getDeclaration(id);
+        if(declaration == undefined) throw new Error(`Metavariable ${this.name.name} is not registered`);
+        const localScopes: Scopes = {
+            ...scopes,
+            tc: declaration.localTC,
+            vc: declaration.localVC
+        };
+        return solution.whnf(localScopes);
+    }
+    static fresh(expectedType: Term, scopes: Scopes) {
+        const meta = new Metavariable(new Name(`m${nextMetaId++}`), expectedType, scopes.tc, scopes.vc);
+        scopes.mc.register(meta);
+        return meta;
+    }
 }
+let nextMetaId = 0; // increment when a metavariable is created
 
 /** regular variables. these are a little bit simpler than the meta kind. */
 class Variable extends Term {
-    constructor(public name: Name, public declaredType: Term) { super(); }
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public name: Name, public declaredType: Term) {
+        super();
+        // analogous to `Metavariable`...
+        this.dependencies = new Set(this.declaredType.dependencies);
+        this.freeVariables = new Set([this.name.id, ...this.declaredType.freeVariables]);
+    }
     toString() { return this.name.name; }
     isDefEq(other: Term, scopes: Scopes) {
-        const left = this.whnf(scopes.vc), right = other.whnf(scopes.vc);
+        const left = this.whnf(scopes), right = other.whnf(scopes);
         if(left instanceof Variable && right instanceof Variable) {
             return left.name.id == right.name.id;
         }
@@ -129,39 +259,67 @@ class Variable extends Term {
             vc: scopes.vc.extend(this.name.id, this)
         };
     }
-    whnf(vc: ValueContext, resolving = new Set<symbol>()): Term {
-        const value = this.evaluate(vc);
-        if(value instanceof Variable && value.name.id == this.name.id) return value; // evaluation made no progress
-        // detect indirect cycles by keeping track of a `resolving` set
-        else if(resolving.has(this.name.id)) {
-            throw new Error(`Cyclic variable assignment involving ${this.name.name}`);
-        }
-        const nextResolving = new Set(resolving);
-        nextResolving.add(this.name.id);
-        return value.whnf(vc, nextResolving);
+    whnf(scopes: Scopes): Term {
+        const id = this.name.id, value = this.evaluate(scopes.vc);
+        if(value == this || (value instanceof Variable && value.name.id == id)) return value;
+        else return value.whnf(scopes);
     }
-    normalize(vc: ValueContext): Term {
-        const head = this.whnf(vc);
-        // once again, if no progress could be made, then this variable is neutral and cannot be resolved further
-        if(head instanceof Variable && head.name.id == this.name.id) return head;
-        else return head.normalize(vc);
+    normalize(scopes: Scopes): Term {
+        const head = this.whnf(scopes);
+        if (head instanceof Variable && head.name.id == this.name.id) return head;
+        return head.normalize(scopes);
     }
 }
 
+interface TermMetadata {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+}
+function captureMetadata(
+    sourceDependencies: ReadonlySet<symbol>,
+    sourceFreeVariables: ReadonlySet<symbol>,
+    ctx: ValueContext,
+    bound?: symbol
+): TermMetadata {
+    const dependencies = new Set(sourceDependencies), freeVariables = new Set<symbol>();
+    const visiting = new Set<symbol>(), visited = new Set<symbol>();
+    function visit(id: symbol): void {
+        if(id == bound) return;
+        if(visiting.has(id)) { freeVariables.add(id); return; } // a cycle!
+        if(visited.has(id)) return;
+        const value = ctx.get(id);
+        if(value == undefined) { freeVariables.add(id); visited.add(id); return; }
+        visiting.add(id);
+        // include its dependencies...
+        for(const d of value.dependencies) { dependencies.add(d); }
+        // ...and recursively visit its free variables
+        for(const nested of value.freeVariables) { visit(nested); }
+        // finished!
+        visiting.delete(id);
+        visited.add(id);
+    }
+    for(const id of sourceFreeVariables) { visit(id); }
+    return {dependencies, freeVariables};
+}
 
 /** closures hold an expression, its `ValueContext`, and the name of an argument waiting to be bound.
 you can then call `apply` to bind the argument and resolve the term. closures can have whatever `compute`
 you want, but usually it's something like `env => something.something(env)` */
-class Closure {
-    constructor(public binder: Name, public compute: (env: ValueContext) => Term, public ctx: ValueContext) {}
+class Closure implements TermMetadata {
+    private readonly metadata: TermMetadata;
+    constructor(
+        public binder: Name,
+        public compute: (env: ValueContext) => Term,
+        public ctx: ValueContext,
+        source: TermMetadata
+    ) {
+        this.metadata = captureMetadata(source.dependencies, source.freeVariables, ctx, binder.id);
+    }
+    get dependencies() { return this.metadata.dependencies; }
+    get freeVariables() { return this.metadata.freeVariables; }
     toString() { return this.compute(this.ctx).toString(); }
-    getEnv(argument: Term, baseCtx = this.ctx) {
-        return baseCtx.extend(this.binder.id, argument);
-    }
-    apply(argument: Term, baseCtx = this.ctx) {
-        return this.compute(this.getEnv(argument, baseCtx));
-    }
-    /** add a variable to the context, then apply this closure on it */
+    getEnv(argument: Term, baseCtx = this.ctx) { return baseCtx.extend(this.binder.id, argument); }
+    apply(argument: Term, baseCtx = this.ctx) { return this.compute(this.getEnv(argument, baseCtx)); }
     onVariable(neutral: Variable) {
         const baseCtx = this.ctx.extend(neutral.name.id, neutral);
         return this.apply(neutral, baseCtx);
@@ -194,10 +352,18 @@ class PiType extends Term {
         if(!(codomainSort instanceof Universe)) throw new Error(`Expected function codomain to be a type, but it was ${evaluatedCodomain.toString()}`);
         return new Universe( Math.max(domainSort.level, codomainSort.level));
     }
-    constructor(public binder: Name, public inType: Term, public outType: Closure) { super(); }
+    ownDependencies: ReadonlySet<symbol>;
+    ownFreeVars: ReadonlySet<symbol>;
+    constructor(public binder: Name, public inType: Term, public outType: Closure) {
+        super();
+        this.ownDependencies = new Set([...this.inType.dependencies, ...this.outType.dependencies]);
+        this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.outType.freeVariables]);
+    }
+    get dependencies() { return this.ownDependencies; }
+    get freeVariables() { return this.ownFreeVars; }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
     isDefEq(other: Term, scopes: Scopes) {
-        const left = this.whnf(scopes.vc), right = other.whnf(scopes.vc);
+        const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof PiType && right instanceof PiType)) return false;
         else if(!left.inType.isDefEq(right.inType, scopes)) return false;
         // create one fresh new variable and check it in both domains
@@ -211,35 +377,69 @@ class PiType extends Term {
     type(vc: ValueContext) { return this.universeSort(vc); }
     evaluate(vc: ValueContext) {
         return new ClosedPiType(this.binder, this.inType.evaluate(vc), new Closure(
-            this.binder, env => this.outType.compute(env), vc
+            this.binder, env => this.outType.compute(env), vc, this.outType
         ), vc);
     }
-    normalize(): Term {
+    normalize(scopes: Scopes) {
         const baseCtx = this.outType.ctx;
-        const normalizedInput = this.inType.normalize(baseCtx);
+        const baseScopes = {...scopes, vc: baseCtx};
+        const normalizedInput = this.inType.normalize(baseScopes);
         const normalizedOutput = new Closure(
             this.binder,
-            env => this.outType.compute(env).normalize(env),
-            baseCtx
+            env => {
+                const codomainScopes: Scopes = {
+                    ...baseScopes,
+                    tc: baseScopes.tc.extend(this.binder.id, normalizedInput),
+                    vc: env
+                };
+                return this.outType.compute(env).normalize(codomainScopes);
+            },
+            baseCtx,
+            this.outType
         );
         return new PiType(this.binder, normalizedInput, normalizedOutput);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        if(!(right instanceof PiType)) return false;
+        else if(!this.inType.unify(right.inType, scopes)) return false;
+        const fresh = new Variable(new Name("unifier"), this.inType);
+        const scopes2 = fresh.addTo(scopes);
+        const leftCodomain = this.outType.onVariable(fresh), rightCodomain = right.outType.onVariable(fresh);
+        return leftCodomain.unify(rightCodomain, scopes2);
     }
 }
 /** ...and once they're `evaluate`d, they capture their context... */
 class ClosedPiType extends PiType {
+    private readonly capturedMetadata: TermMetadata;
     constructor(binder: Name, inType: Term, outType: Closure, public myCtx: ValueContext) {
         super(binder, inType, outType);
+        this.capturedMetadata = captureMetadata(
+            new Set([...inType.dependencies, ...outType.dependencies]),
+            new Set([...inType.freeVariables, ...outType.freeVariables]),
+            myCtx,
+            binder.id
+        );
     }
+    get dependencies() { return this.capturedMetadata.dependencies; }
+    get freeVariables() { return this.capturedMetadata.freeVariables; }
     type() { return this.universeSort(this.myCtx); }
-    evaluate() { return this; /* avoid using `PiType`'s version */}
-    normalize() {
-        // more or less equivalent to the base class, this one just makes a `ClosedPiType` at the end instead
+    evaluate() { return this; /* avoid using `PiType`'s version */ }
+    normalize(scopes: Scopes) {
         const baseCtx = this.myCtx;
-        const normalizedInput = this.inType.normalize(baseCtx);
+        const baseScopes: Scopes = {...scopes, vc: baseCtx};
+        const normalizedInput = this.inType.normalize(baseScopes);
         const normalizedOutput = new Closure(
             this.binder,
-            env => this.outType.compute(env).normalize(env),
-            baseCtx
+            env => {
+                const codomainScopes: Scopes = {
+                    ...baseScopes,
+                    tc: baseScopes.tc.extend(this.binder.id, normalizedInput),
+                    vc: env
+                };
+                return this.outType.compute(env).normalize(codomainScopes);
+            },
+            baseCtx,
+            this.outType
         );
         return new ClosedPiType(this.binder, normalizedInput, normalizedOutput, baseCtx);
     }
@@ -267,17 +467,25 @@ class PiTypeExpr extends Expression {
             throw new Error(`Expected output to be a type, but it was ${evaluatedOutType.toString()}`);
         }
         return new PiType(this.binder, inType.evaluate(scopes.vc), new Closure(
-            this.binder, env => outType.evaluate(env), scopes.vc
+            this.binder, env => outType.evaluate(env), scopes.vc, outType
         ));
     }
 }
 
 /** dependent functions */
 class Pi extends Term {
-    constructor(public binder: Name, public inType: Term, public body: Term) { super(); }
+    ownDependencies: ReadonlySet<symbol>;
+    ownFreeVars: ReadonlySet<symbol>;
+    constructor(public binder: Name, public inType: Term, public body: Term) {
+        super();
+        this.ownDependencies = new Set([...this.inType.dependencies, ...this.body.dependencies]);
+        this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.body.freeVariables.values().filter(x => x != this.binder.id)]);
+    }
+    get dependencies() { return this.ownDependencies; }
+    get freeVariables() { return this.ownFreeVars; }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
     isDefEq(other: Term, scopes: Scopes) {
-        const left = this.whnf(scopes.vc), right = other.whnf(scopes.vc);
+        const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof Pi && right instanceof Pi)) return false;
         else if(!left.inType.isDefEq(right.inType, scopes)) return false;
         const fresh = new Variable(new Name(`_${left.binder.name}`), left.inType);
@@ -288,41 +496,66 @@ class Pi extends Term {
     }
     type(vc: ValueContext) {
         return new ClosedPiType(this.binder, this.inType.evaluate(vc), new Closure(
-            this.binder, env => this.body.type(env), vc
+            this.binder, env => this.body.type(env), vc, this.body
         ), vc);
     }
     /** constructs a closure, usually as a fallback for `ClosedPi.closure` */
     closure(fallbackCtx: ValueContext) {
-        return new Closure(this.binder, env => this.body.evaluate(env), fallbackCtx);
+        return new Closure(this.binder, env => this.body.evaluate(env), fallbackCtx, this.body);
     }
     evaluate(vc: ValueContext) { return new ClosedPi(this.binder, this.inType.evaluate(vc), this.body, vc); }
-    normalize(vc: ValueContext) {
-        const baseCtx = vc;
-        const normalizedInput = this.inType.normalize(baseCtx);
+    normalize(scopes: Scopes) {
+        const baseCtx = scopes.vc;
+        const localScopes = {...scopes, vc: baseCtx};
+        const normalizedInput = this.inType.normalize(localScopes);
         const neutral = new Variable(this.binder, normalizedInput);
-        const normalizedBody = this.body.normalize(baseCtx.extend(this.binder.id, neutral));
-        // unlike `evaluate`, this will not close the `Pi`
+        const bodyCtx = baseCtx.extend(this.binder.id, neutral);
+        const normalizedBody = this.body.normalize({...scopes, vc: bodyCtx});
         return new Pi(this.binder, normalizedInput, normalizedBody);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        if(!(right instanceof Pi)) return false;
+        else if(!this.inType.unify(right.inType, scopes)) return false;
+        const fresh = new Variable(new Name("unifier"), this.inType);
+        const scopes2 = fresh.addTo(scopes);
+        // get the closure for each environment
+        const leftClosure = this.closure(scopes.vc), rightClosure = right.closure(scopes.vc);
+        // and instantiate them both on the dummy variable
+        const leftBody = leftClosure.onVariable(fresh), rightBody = rightClosure.onVariable(fresh);
+        return leftBody.unify(rightBody, scopes2);
     }
 }
 /** a version of `Pi` that has captured the context given to it from `evaluate` */
 class ClosedPi extends Pi {
-    constructor(public binder: Name, public inType: Term, public body: Term, public myCtx: ValueContext) { super(binder, inType, body); }
+    private readonly capturedMetadata: TermMetadata;
+    constructor(binder: Name, inType: Term, body: Term, public myCtx: ValueContext) {
+        super(binder, inType, body);
+        this.capturedMetadata = captureMetadata(
+            new Set([...inType.dependencies, ...body.dependencies]),
+            new Set([...inType.freeVariables, ...body.freeVariables]),
+            myCtx,
+            binder.id
+        );
+    }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
+    get dependencies() { return this.capturedMetadata.dependencies; }
+    get freeVariables() { return this.capturedMetadata.freeVariables; }
     type() {
         return new ClosedPiType(this.binder, this.inType, new Closure(
-            this.binder, env => this.body.type(env), this.myCtx
+            this.binder, env => this.body.type(env), this.myCtx, this.body
         ), this.myCtx);
     }
     /** constructs a `Closure` by binding this function's argument */
-    closure() { return new Closure(this.binder, env => this.body.evaluate(env), this.myCtx); }
+    closure() { return new Closure(this.binder, env => this.body.evaluate(env), this.myCtx, this.body); }
     evaluate() { return this; /* avoid using `Pi`'s version */ }
-    normalize() {
-        // similar to `Pi`'s version, but using this object's own context
+    normalize(scopes: Scopes) {
+        // similar to `Pi`'s version, but using this variable's own context
         const baseCtx = this.myCtx;
-        const normalizedInput = this.inType.normalize(baseCtx);
+        const localScopes = {...scopes, vc: baseCtx};
+        const normalizedInput = this.inType.normalize(localScopes);
         const neutral = new Variable(this.binder, normalizedInput);
-        const normalizedBody = this.body.normalize(baseCtx.extend(this.binder.id, neutral));
+        const bodyCtx = baseCtx.extend(this.binder.id, neutral);
+        const normalizedBody = this.body.normalize({...scopes, vc: bodyCtx});
         return new ClosedPi(this.binder, normalizedInput, normalizedBody, baseCtx);
     }
 }
@@ -346,10 +579,16 @@ class PiExpr extends Expression {
 
 /** call a function on an argument and return the result */
 class Call extends Term {
-    constructor(public func: Term, public arg: Term) { super(); }
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public func: Term, public arg: Term) {
+        super();
+        this.dependencies = new Set([...this.func.dependencies, ...this.arg.dependencies]);
+        this.freeVariables = new Set([...this.func.freeVariables, ...this.arg.freeVariables]);
+    }
     toString() { return `(${this.func}) (${this.arg})`; }
     isDefEq(other: Term, scopes: Scopes) {
-        const left = this.whnf(scopes.vc), right = other.whnf(scopes.vc);
+        const left = this.whnf(scopes), right = other.whnf(scopes);
         if(left instanceof Call && right instanceof Call) {
             return left.func.isDefEq(right.func, scopes) && left.arg.isDefEq(right.arg, scopes);
         }
@@ -371,22 +610,29 @@ class Call extends Term {
         if(func instanceof ClosedPi) return func.closure().apply(arg);
         else return new Call(func, arg);
     }
-    whnf(vc: ValueContext): Term {
-        const func = this.func.whnf(vc);
+    whnf(scopes: Scopes): Term {
+        const func = this.func.whnf(scopes);
         if(func instanceof ClosedPi) {
-            // yay, reduce it!
-            const arg = this.arg.evaluate(vc), closure = func.closure(), env = closure.getEnv(arg);
-            return closure.compute(env).whnf(env);
+            const argument = this.arg.evaluate(scopes.vc);
+            const closure = func.closure();
+            const env = closure.getEnv(argument);
+            const body = closure.compute(env);
+            return body.whnf({...scopes, vc: env});
         }
-        return new Call(func, this.arg);
+        // otherwise the application is neutral/irreducible
+        else return new Call(func, this.arg);
     }
-    normalize(vc: ValueContext) {
-        // same as `whnf`, except that if I can't beta-reduce, I will normalize the function and argument instead
-        const func = this.func.whnf(vc);
-        if(func instanceof ClosedPi) return this.whnf(vc);
-        return new Call(func.normalize(vc), this.arg.normalize(vc));
+    normalize(scopes: Scopes) {
+        const head = this.whnf(scopes);
+        if(head instanceof Call) {
+            return new Call(head.func.normalize(scopes), head.arg.normalize(scopes));
+        } else return head.normalize(scopes);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        return right instanceof Call && this.func.unify(right.func, scopes) && this.arg.unify(right.arg, scopes);
     }
 }
+
 class CallExpr extends Expression {
     constructor(public func: Expression, public arg: Expression) { super(); }
     toString() { return `(${this.func.toString()}) (${this.arg.toString()})`; }
@@ -594,7 +840,7 @@ testDefEq("beta-reduced arguments still distinguish different variables", fDoubl
 // utility function to ensure that re-applying `whnf` doesn't do anything special
 function testWhnfIdempotence(description: string, term: Term, testScopes: Scopes) {
     try {
-        const once = term.whnf(testScopes.vc), twice = once.whnf(testScopes.vc);
+        const once = term.whnf(testScopes), twice = once.whnf(testScopes);
         test(description, once.constructor == twice.constructor && once.isDefEq(twice, testScopes) && twice.isDefEq(once, testScopes));
     } catch(e) {
         console.warn(`test failed: ${description} (threw an error: ${e?.toString()})`);
@@ -654,49 +900,48 @@ if(!(evaluatedFunctionType instanceof ClosedPiType)) {
     test("ClosedPiType codomain uses the original captured environment", codomain instanceof Variable && codomain.name.id == capturedC.variable.name.id);
 }
 
-
 /** helper function for checking if a term is 'beta-normal'. basically, false if `normalize` would do anything */
-function isBetaNormal(term: Term, vc: ValueContext): boolean {
+function isBetaNormal(term: Term, scopes: Scopes): boolean {
     if(term instanceof Universe) return true;
     else if(term instanceof Variable) {
-        const head = term.whnf(vc);
+        const head = term.whnf(scopes);
         if(head instanceof Variable && head.name.id == term.name.id) return true;
-        else return isBetaNormal(head, vc);
+        else return isBetaNormal(head, scopes);
     } else if(term instanceof Call) {
-        const func = term.func.whnf(vc);
+        const func = term.func.whnf(scopes);
         if(func instanceof ClosedPi) return false;
-        return isBetaNormal(term.func, vc) && isBetaNormal(term.arg, vc);
+        return isBetaNormal(term.func, scopes) && isBetaNormal(term.arg, scopes);
     } else if(term instanceof ClosedPiType) {
         const baseCtx = term.myCtx;
         const neutral = new Variable(term.binder, term.inType);
         const env = term.outType.getEnv(neutral, baseCtx), codomain = term.outType.compute(env);
-        return isBetaNormal(term.inType, baseCtx) && isBetaNormal(codomain, env);
+        return isBetaNormal(term.inType, {...scopes, vc: baseCtx}) && isBetaNormal(codomain, {...scopes, vc: env});
     } else if(term instanceof PiType) {
         const baseCtx = term.outType.ctx;
         const neutral = new Variable(term.binder, term.inType);
         const env = term.outType.getEnv(neutral, baseCtx), codomain = term.outType.compute(env);
-        return isBetaNormal(term.inType, baseCtx) && isBetaNormal(codomain, env);
+        return isBetaNormal(term.inType, {...scopes, vc: baseCtx}) && isBetaNormal(codomain, {...scopes, vc: env});
     } else if(term instanceof ClosedPi) {
         const baseCtx = term.myCtx;
         const neutral = new Variable(term.binder, term.inType);
         const bodyCtx = baseCtx.extend(term.binder.id, neutral);
-        return isBetaNormal(term.inType, baseCtx) && isBetaNormal(term.body, bodyCtx);
+        return isBetaNormal(term.inType, {...scopes, vc: baseCtx}) && isBetaNormal(term.body, {...scopes, vc: bodyCtx});
     } else if(term instanceof Pi) {
         const neutral = new Variable(term.binder, term.inType);
-        const bodyCtx = vc.extend(term.binder.id, neutral);
-        return isBetaNormal(term.inType, vc) && isBetaNormal(term.body, bodyCtx);
+        const bodyCtx = scopes.vc.extend(term.binder.id, neutral);
+        return isBetaNormal(term.inType, scopes) && isBetaNormal(term.body, {...scopes, vc: bodyCtx});
     }
     return true;
 }
-function normalizeAndCheck(description: string, input: Term, expected: Term, testScopes: Scopes, vc: ValueContext = testScopes.vc) {
+function normalizeAndCheck(description: string, input: Term, expected: Term, testScopes: Scopes) {
     try {
-        const result = input.normalize(vc);
+        const result = input.normalize(testScopes);
         test(
             description,
-            isBetaNormal(result, vc) && result.isDefEq(expected, testScopes) && expected.isDefEq(result, testScopes)
+            isBetaNormal(result, testScopes) && result.isDefEq(expected, testScopes) && expected.isDefEq(result, testScopes)
         );
         return result;
-    } catch (e) {
+    } catch(e) {
         console.warn(`test failed: ${description} (threw an error: ${e?.toString()})`);
         return undefined;
     }
@@ -706,7 +951,6 @@ const aSymbol = new Name("a");
 const aBinding = bindNew(scopes, aSymbol, new Universe(0));
 const aVariable = aBinding.variable;
 const aScopes = aBinding.scopes;
-
 const identity = (x => new PiExpr(x, new UniverseExpr(0), new IdExpr(x)))(new Name("x"));
 const anotherIdentity = new CallExpr(identity, new IdExpr(aSymbol)).check(aScopes);
 normalizeAndCheck("identity application normalizes to its argument", anotherIdentity, aVariable, aScopes);
@@ -720,10 +964,6 @@ const evenMoreIdentity = (z => new CallExpr(
     innerIdentity
 ))(new Name("z")).check(aScopes);
 normalizeAndCheck("nested identity applications fully normalize", evenMoreIdentity, aVariable, aScopes);
-
-// ---------------------------------------------------------
-// 3. Beta-reduction inside a neutral application's argument
-// ---------------------------------------------------------
 
 const func = new Name("f");
 const ft = new PiTypeExpr(new Name("input"), new UniverseExpr(0), new UniverseExpr(0)).check(scopes);
@@ -744,15 +984,11 @@ const functionWithRedex = ((x, y) => new PiExpr(
         new IdExpr(x)
     )
 ))(new Name("x"), new Name("y")).check(scopes);
-
-const expectedIdentityX = new Name("x");
-
-const expectedIdentity = new PiExpr(
-    expectedIdentityX,
+const expectedIdentity = (x => new PiExpr(
+    x,
     new UniverseExpr(0),
-    new IdExpr(expectedIdentityX)
-).check(scopes);
-
+    new IdExpr(x)
+))(new Name("x")).check(scopes);
 normalizeAndCheck("function bodies are normalized under binders", functionWithRedex, expectedIdentity, scopes);
 
 const nx = new Name("x"), ny = new Name("y"), nz = new Name("z");
@@ -766,10 +1002,8 @@ const nestedFunction = new PiExpr(
         )
     )
 ).check(scopes);
-
 const ex = new Name("outer"), ey = new Name("inner");
 const expectedNestedFunction = new PiExpr(ex, new UniverseExpr(0), new PiExpr(ey, new UniverseExpr(0), new IdExpr(ex))).check(scopes);
-
 const normalizedNested = normalizeAndCheck("nested function bodies are fully normalized", nestedFunction, expectedNestedFunction, scopes);
 
 const tx = new Name("x"), ty = new Name("y");
@@ -780,16 +1014,15 @@ const dependentType = new PiTypeExpr(
         new IdExpr(tx)
     )
 ).check(scopes);
-const normalizedDependentType = dependentType.normalize();
-test(
-    "dependent codomain normalizes when instantiated",
-    () => {
-        if(!(normalizedDependentType instanceof PiType)) return false;
-        const probe = new Variable(new Name("probe"), new Universe(0));
-        const codomain = normalizedDependentType.outType.apply(probe);
-        return codomain instanceof Variable && codomain.name.id == probe.name.id && isBetaNormal(normalizedDependentType, scopes.vc);
-    }
-);
+const normalizedDependentType = dependentType.normalize(scopes);
+test("dependent codomain normalizes when instantiated", () => {
+    if(!(normalizedDependentType instanceof PiType)) return false;
+    const probe = new Variable(new Name("probe"), new Universe(0));
+    const codomain = normalizedDependentType.outType.apply(probe);
+    return codomain instanceof Variable
+        && codomain.name.id == probe.name.id
+        && isBetaNormal(normalizedDependentType, scopes);
+});
 
 const domainA = new Name("A"), domainX = new Name("x");
 const reducibleDomain = new CallExpr(
@@ -797,37 +1030,191 @@ const reducibleDomain = new CallExpr(
     new UniverseExpr(0)
 );
 const functionWithReducibleDomain = new PiExpr(domainX, reducibleDomain, new IdExpr(domainX)).check(scopes);
-const normalizedDomainFunction = functionWithReducibleDomain.normalize(scopes.vc);
-test(
-    "function input types are normalized",
-    () => normalizedDomainFunction instanceof Pi &&
-        normalizedDomainFunction.inType instanceof Universe &&
-        normalizedDomainFunction.inType.level == 0 &&
-        isBetaNormal(normalizedDomainFunction, scopes.vc)
+const normalizedDomainFunction = functionWithReducibleDomain.normalize(scopes);
+test("function input types are normalized", () =>
+    normalizedDomainFunction instanceof Pi &&
+    normalizedDomainFunction.inType instanceof Universe &&
+    normalizedDomainFunction.inType.level == 0 &&
+    isBetaNormal(normalizedDomainFunction, scopes)
 );
-test(
-    "normalizing an already normalized term changes nothing",
-    () => {
-        if(!normalizedNested) return false;
-        const once = normalizedNested.normalize(scopes.vc);
-        const twice = once.normalize(scopes.vc);
-        return isBetaNormal(once, scopes.vc) &&
-            isBetaNormal(twice, scopes.vc) &&
-            once.isDefEq(twice, scopes) &&
-            twice.isDefEq(once, scopes);
-    }
-);
+test("normalizing an already normalized term changes nothing", () => {
+    if(!normalizedNested) return false;
+    const once = normalizedNested.normalize(scopes);
+    const twice = once.normalize(scopes);
+    return isBetaNormal(once, scopes) &&
+        isBetaNormal(twice, scopes) &&
+        once.isDefEq(twice, scopes) &&
+        twice.isDefEq(once, scopes);
+});
 
 const bBinding = bindNew(aScopes, new Name("b"), new Universe(0));
+test("normalizing nested functions preserves captured arguments", () => {
+    if(!normalizedNested) return false;
+    const closedOuter = normalizedNested.evaluate(bBinding.scopes.vc);
+    if(!(closedOuter instanceof ClosedPi)) return false;
+    const inner = closedOuter.closure().apply(aVariable);
+    if(!(inner instanceof ClosedPi)) return false;
+    const result = inner.closure().apply(bBinding.variable);
+    return result instanceof Variable && result.name.id == aVariable.name.id;
+});
+
+// metavariable time!!!
+const mc = scopes.mc;
+
+const metaA = new Metavariable(new Name("a"), new Universe(0), scopes.tc, scopes.vc);
+const metaB = new Metavariable(new Name("b"), new Universe(0), scopes.tc, scopes.vc);
+const mx = new Name("x"), my = new Name("y"), mz = new Name("z");
+const argument = new Name("argument");
+const xVariable = new Variable(mx, new Universe(0)), yVariable = new Variable(my, new Universe(0));
+// environment: x -> y, y -> ?a, z -> ?b
+const capturedVC = scopes.vc.extend(mx.id, yVariable).extend(my.id, metaA).extend(mz.id, metaB);
+const source = xVariable;
+const closure = new Closure(argument, env => source.evaluate(env), capturedVC, source);
+test("closure includes dependencies from captured values", closure.dependencies.has(metaA.name.id));
+test("closure follows transitive captured dependencies", closure.dependencies.has(metaA.name.id));
+test("closure ignores unrelated environment values", !closure.dependencies.has(metaB.name.id));
+test("resolved captured variables are no longer free", closure.freeVariables.size == 0);
+
+const neutralVC = scopes.vc.extend(mx.id, xVariable);
+const neutralClosure = new Closure(argument, env => source.evaluate(env), neutralVC, source);
+test("neutral captured variables remain free", neutralClosure.freeVariables.has(mx.id));
+
+const closedFunction = new Pi(argument, new Universe(0), source).evaluate(capturedVC);
+test("ClosedPi includes dependencies from captured values", closedFunction.dependencies.has(metaA.name.id));
+test("ClosedPi excludes unrelated captured dependencies", !closedFunction.dependencies.has(metaB.name.id));
+
+const goodTypeMeta = Metavariable.fresh(new Universe(1), scopes);
+test("valid universe assignment succeeds", mc.assign(goodTypeMeta, new Universe(0)));
+test("assigned metavariable can be retrieved", mc.get(goodTypeMeta.name.id) instanceof Universe);
+
+const badTypeMeta = Metavariable.fresh(new Universe(0), scopes);
+test("assignment with an incorrect type fails", !mc.assign(badTypeMeta, new Universe(0)));
+
+const directCycle = Metavariable.fresh(new Universe(1), scopes);
+test("direct self-dependency is rejected", !mc.assign(directCycle, directCycle));
+
+const first = Metavariable.fresh(new Universe(1), scopes), second = Metavariable.fresh(new Universe(1), scopes);
+test("first metavariable can depend on second", mc.assign(first, second));
+test("indirect dependency cycle is rejected", !mc.assign(second, first));
+test("already assigned metavariable cannot be overwritten", !mc.assign(first, new Universe(0)));
+
+const metaBeforeX = Metavariable.fresh(new Universe(0), scopes);
+const xVar = new Variable(new Name("x"), new Universe(0)), scopesWithX = xVar.addTo(scopes);
+test("out-of-scope variable assignment is rejected", !mc.assign(metaBeforeX, xVar));
+const metaAfterX = Metavariable.fresh(new Universe(0), scopesWithX);
+test("in-scope variable assignment succeeds", mc.assign(metaAfterX, xVar));
+
+const outerMeta = Metavariable.fresh(new Universe(1), scopes);
+const innerMeta = Metavariable.fresh(new Universe(1), scopesWithX);
+test("metavariable from a larger context is rejected", !mc.assign(outerMeta, innerMeta));
+
+const m = Metavariable.fresh(new Universe(1), scopes);
+const n = Metavariable.fresh(new Universe(1), scopes);
+const p = Metavariable.fresh(new Universe(1), scopes);
+const success = mc.transaction(() => {
+    mc.assign(m, new Universe(0));
+    mc.assign(n, m);
+    const third = mc.assign(p, p); // this should fail
+    return third;
+});
+test("transaction fails when a later assignment is invalid", !success);
+test("first assignment was rolled back", mc.get(m.name.id) == undefined);
+test("second assignment was rolled back", mc.get(n.name.id) == undefined);
+test("failed assignment remains unsolved", mc.get(p.name.id) == undefined);
+test("dependency edge from second assignment was rolled back", !mc.dependsOn(n.name.id, m.name.id));
+
+const baseline = Metavariable.fresh(new Universe(1), scopes), temporary = Metavariable.fresh(new Universe(1), scopes);
+test("baseline assignment succeeds", mc.assign(baseline, new Universe(0)));
+const baselineValue = mc.get(baseline.name.id);
+const result = mc.transaction(() => {
+    mc.assign(temporary, baseline); // should work
+    return mc.assign(temporary, temporary); // should fail (reassignment)
+});
+test("transaction with a pre-existing assignment fails", !result);
+test("pre-existing solution survives rollback", mc.get(baseline.name.id) == baselineValue);
+test("temporary assignment is rolled back", mc.get(temporary.name.id) == undefined);
+
+const committedM = Metavariable.fresh(new Universe(1), scopes);
+const committedN = Metavariable.fresh(new Universe(1), scopes);
+const committed = mc.transaction(() => {
+    if(!mc.assign(committedM, new Universe(0))) return false;
+    return mc.assign(committedN, committedM);
+});
+test("successful transaction commits", committed);
+test("first committed solution is retained", mc.get(committedM.name.id) instanceof Universe);
+test("second committed solution is retained", mc.get(committedN.name.id) == committedM);
+test("committed dependency edge is retained", mc.dependsOn(committedN.name.id, committedM.name.id));
+
+const exceptional = Metavariable.fresh(new Universe(1), scopes);
+let caughtError = false;
+try {
+    mc.transaction(() => {
+        mc.assign(exceptional, new Universe(0));
+        throw new Error("simulated failure");
+    });
+} catch(error) {
+    caughtError = error instanceof Error && error.message == "simulated failure";
+}
+test("transaction propagates exceptions", caughtError);
+test("transaction rolls back after an exception", mc.get(exceptional.name.id) == undefined);
+
+const manualA = Metavariable.fresh(new Universe(1), scopes), manualB = Metavariable.fresh(new Universe(1), scopes);
+const snapshot = mc.snapshot();
+mc.assign(manualA, new Universe(0));
+mc.assign(manualB, manualA);
+mc.restore(snapshot);
 test(
-    "normalizing nested functions preserves captured arguments",
-    () => {
-        if(!normalizedNested) return false;
-        const closedOuter = normalizedNested.evaluate(bBinding.scopes.vc);
-        if(!(closedOuter instanceof ClosedPi)) return false;
-        const inner = closedOuter.closure().apply(aVariable);
-        if(!(inner instanceof ClosedPi)) return false;
-        const result = inner.closure().apply(bBinding.variable);
-        return result instanceof Variable && result.name.id == aVariable.name.id;
-    }
+    "manual restore removes assignments made after snapshot",
+    mc.get(manualA.name.id) == undefined && mc.get(manualB.name.id) == undefined
+);
+test("manual restore removes dependency edges", !mc.dependsOn(manualB.name.id, manualA.name.id));
+
+// unification time!!
+const scopesForUnification: Scopes = {...scopes, mc: new MetaContext()};
+
+const testMeta = Metavariable.fresh(new Universe(1), scopesForUnification);
+test("unification solves a metavariable", () => testMeta.tryUnify(new Universe(0), scopesForUnification));
+test("solved metavariable resolves to its solution", () => {
+    const result = testMeta.whnf(scopesForUnification);
+    return result instanceof Universe && result.level == 0;
+});
+
+const reflexive = Metavariable.fresh(new Universe(1), scopesForUnification);
+test("an unsolved metavariable unifies with itself", () => reflexive.tryUnify(reflexive, scopesForUnification));
+test("reflexive unification leaves no assignment", () => scopesForUnification.mc.get(reflexive.name.id) == undefined);
+
+const badType = Metavariable.fresh(new Universe(0), scopesForUnification);
+test("unification rejects an incorrectly typed solution", () => !badType.tryUnify(new Universe(0), scopesForUnification));
+test("failed type unification leaves no assignment", () => scopesForUnification.mc.get(badType.name.id) == undefined);
+
+const cyclic = Metavariable.fresh(new Universe(1), scopesForUnification);
+test("unification rejects a direct occurs-check cycle", () => !cyclic.tryUnify(
+    new Call(new Universe(0), cyclic),
+    scopesForUnification
+));
+test("direct occurs-check failure leaves no assignment", () => scopesForUnification.mc.get(cyclic.name.id) == undefined);
+
+const fType2 = new PiTypeExpr(new Name("z"), new UniverseExpr(0), new UniverseExpr(0)).check(scopesForUnification);
+const fBinding2 = bindNew(scopesForUnification, new Name("f"), fType2);
+const aBinding2 = bindNew(fBinding2.scopes, new Name("a"), new Universe(0));
+const m2 = Metavariable.fresh(new Universe(0), aBinding2.scopes);
+const leftApplication = new Call(fBinding2.variable, m2);
+const rightApplication = new Call(fBinding2.variable, aBinding2.variable);
+
+test("unification solves metavariables inside applications", () => leftApplication.tryUnify(
+    rightApplication,
+    aBinding2.scopes
+));
+test("application metavariable resolves to its argument", () => m2.whnf(aBinding2.scopes).isDefEq(
+    aBinding2.variable, aBinding2.scopes
+));
+
+const i = identity.check(scopes), identityType = i.type(scopes.vc);
+const f2 = Metavariable.fresh(identityType, scopes);
+test("function metavariable can be assigned", scopes.mc.assign(f2, i));
+const binding = bindNew(scopes, new Name("a"), new Universe(0));
+const application = new Call(f2, binding.variable);
+test(
+    "application reduces through a solved function metavariable",
+    application.whnf(binding.scopes).isDefEq(binding.variable, binding.scopes)
 );
