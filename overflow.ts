@@ -1,4 +1,4 @@
-console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.3.0`);
+console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.4.0`);
 
 /** names. every name stores a string (for me to read) and a symbol (for programs to read).
 the symbols are useful when I want to avoid accidentally causing name collisions. */
@@ -15,11 +15,14 @@ abstract class Expression {
     abstract check(scopes: Scopes): Term;
     /** similar to `check`, but we have a known expected type. */
     verify(scopes: Scopes, expectedType: Term) {
-        // for a default implementation, just infer the type and compare it to the expected type
-        const checked = this.check(scopes);
-        const ctype = checked.type(scopes.vc);
-        if(!ctype.isDefEq(expectedType, scopes)) {
-            throw new Error(`Expected ${this.toString()} to have type ${expectedType.toString()}, but it was ${ctype.toString()}`);
+        let checked: Term | undefined, actualType: Term | undefined;
+        const success = scopes.mc.transaction(() => {
+            checked = this.check(scopes);
+            actualType = checked.type(scopes.vc);
+            return actualType.unify(expectedType, scopes);
+        });
+        if(!success || checked == undefined) {
+            throw new Error(`Expected ${this.toString()} to have type ${expectedType.toString()}, but it had type ${actualType?.toString() ?? "<unknown>"}`);
         }
         return checked;
     }
@@ -53,17 +56,20 @@ abstract class Term {
         return head.normalize(scopes);
     }
     unifyInner(right: Term, scopes: Scopes) { return this.isDefEq(right, scopes); }
-    unify(other: Term, scopes: Scopes) {
+    /** attempt to make these definitionally equal by assigning metavariables. make sure you roll
+    back if it doesn't work, or use `tryUnify()` instead */
+    unify(other: Term, scopes: Scopes): boolean {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         // if they're already definitionally equal, no work is necessary
-        if (left == right || left.isDefEq(right, scopes)) return true;
+        if(left == right || left.isDefEq(right, scopes)) return true;
         // metavariables are weird so they get their own section.
         if(left instanceof Metavariable && right instanceof Metavariable && left.name.id == right.name.id) return true;
         if(left instanceof Metavariable && scopes.mc.assign(left, right)) return true;
         if(right instanceof Metavariable && scopes.mc.assign(right, left)) return true;
         // otherwise, call this term's specialized `unifyInner`
-        return this.unifyInner(other, scopes);
+        return left.unifyInner(right, scopes);
     }
+    /** attempt to make these definitionally equal by assigning metavariables, roll back on failure. */
     tryUnify(other: Term, scopes: Scopes) {
         return scopes.mc.transaction(() => this.unify(other, scopes));
     }
@@ -133,13 +139,16 @@ class MetaContext {
         visited.add(start);
         return (this.dependencies.get(start)?.values() ?? []).some(d => this.dependsOn(d, target, visited));
     }
+    dependenciesOf(id: symbol): ReadonlySet<symbol> {
+        return this.dependencies.get(id) ?? new Set();
+    }
     /** determines whether an assignment is valid without actually doing it */
     canAssign(meta: Metavariable, solution: Term) {
         const id = meta.name.id;
         if(this.declarations.get(id) != meta) return false;
         if(this.map.has(id)) return false;
         if(solution.freeVariables.values().some(vid => !meta.localTC.has(vid))) return false;
-        for (const dependency of solution.dependencies) {
+        for(const dependency of solution.dependencies) {
             const dependencyMeta = this.declarations.get(dependency);
             if(this.dependsOn(dependency, id)) return false;
             else if(dependencyMeta == undefined) return false;
@@ -176,12 +185,28 @@ class MetaContext {
         const before = this.snapshot();
         try {
             const result = action();
-            if (!result) this.restore(before);
+            if(!result) this.restore(before);
             return result;
         } catch(error) {
             this.restore(before);
             throw error;
         }
+    }
+    /** helper for showing which metavariables haven't been solved yet */
+    findUnsolvedMetavariables(terms: readonly Term[]): Metavariable[] {
+        const pending: symbol[] = [];
+        for(const term of terms) pending.push(...term.dependencies);
+        const visited = new Set<symbol>(), found = new Map<symbol, Metavariable>();
+        while(pending.length) {
+            const id = pending.pop()!;
+            if(visited.has(id)) continue; else visited.add(id);
+            const declaration = this.getDeclaration(id);
+            if(declaration == undefined) continue;
+            else if(this.get(id) == undefined) found.set(id, declaration);
+            for(const dependency of this.dependenciesOf(id)) pending.push(dependency);
+            for(const dependency of declaration.expectedType.dependencies) pending.push(dependency);
+        }
+        return [...found.values()];
     }
 }
 /** sometimes the `MetaContext` needs to be reverted to its previous state after a partial assignment */
@@ -266,7 +291,7 @@ class Variable extends Term {
     }
     normalize(scopes: Scopes): Term {
         const head = this.whnf(scopes);
-        if (head instanceof Variable && head.name.id == this.name.id) return head;
+        if(head instanceof Variable && head.name.id == this.name.id) return head;
         return head.normalize(scopes);
     }
 }
@@ -449,26 +474,19 @@ class PiTypeExpr extends Expression {
     constructor(public binder: Name, public inType: Expression, public outType: Expression) { super(); }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
     check(scopes: Scopes) {
-        // minor TODO: see if this can be refactored to reuse `universeSort`
-        const inType = this.inType.check(scopes);
-        if(!(inType.type(scopes.vc) instanceof Universe)) {
-            throw new Error(`Expected input to be a type, but it was ${inType.toString()}`);
-        }
-        // make the binder available while checking the output type
-        const tc2 = scopes.tc.extend(this.binder.id, inType);
-        const scopes2 = {...scopes, tc: tc2};
-        // check that the output is also a type...
-        const outType = this.outType.check(scopes2);
-        // yes I'm inconsistent with how I name these dummy variables. who's going to see it anyway?
-        const fresh = new Variable(new Name(`_${this.binder.name}`), inType.evaluate(scopes.vc));
+        const inType = this.inType.check(scopes).evaluate(scopes.vc);
+        const inputSort = inType.type(scopes.vc).whnf(scopes);
+        if(!(inputSort instanceof Universe)) throw new Error(`Expected input to be a type, but it was ${inType.toString()}`)
+        // introduce the same neutral variable in both contexts to check them
+        const fresh = new Variable(this.binder, inType);
         const env = scopes.vc.extend(this.binder.id, fresh);
-        const evaluatedOutType = outType.evaluate(env), outSort = evaluatedOutType.type(env);
-        if(!(outSort instanceof Universe)) {
-            throw new Error(`Expected output to be a type, but it was ${evaluatedOutType.toString()}`);
-        }
-        return new PiType(this.binder, inType.evaluate(scopes.vc), new Closure(
-            this.binder, env => outType.evaluate(env), scopes.vc, outType
-        ));
+        const scopes2: Scopes = {...scopes, tc: scopes.tc.extend(this.binder.id, inType), vc: env};
+        const outType = this.outType.check(scopes2);
+        const evaluatedOutType = outType.evaluate(env);
+        const outSort = evaluatedOutType.type(env).whnf(scopes2);
+        if(!(outSort instanceof Universe)) throw new Error(`Expected output to be a type, but it was ${evaluatedOutType.toString()}`);
+        // yay, it all worked out
+        return new PiType(this.binder, inType, new Closure(this.binder, env => outType.evaluate(env), scopes.vc, outType));
     }
 }
 
@@ -562,18 +580,85 @@ class ClosedPi extends Pi {
 
 /** an `Expression` that constructs a dependent function */
 class PiExpr extends Expression {
-    /** for now, the input type must be explicitly specified. TODO: add inference via metavariables */
-    constructor(public binder: Name, public inType: Expression, public body: Expression) { super(); }
-    toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
-    check(scopes: Scopes) {
-        const inType = this.inType.check(scopes);
-        if(!(inType.type(scopes.vc) instanceof Universe)) {
-            throw new Error(`Expected input type to be a type, but it was ${inType.toString()}`);
+    public binder: Name;
+    public inType: Expression | undefined;
+    public body: Expression;
+    // overloads to handle either passing an expected type or not
+    constructor(binder: Name, body: Expression);
+    constructor(binder: Name, inType: Expression, body: Expression);
+    // handle both overloads at once
+    constructor(binder: Name, inTypeOrBody: Expression, body?: Expression) {
+        super();
+        this.binder = binder;
+        // assign properties based on which overload was used
+        if(body == undefined) {
+            this.inType = undefined;
+            this.body = inTypeOrBody;
+        } else {
+            this.inType = inTypeOrBody;
+            this.body = body;
         }
-        const tc2 = scopes.tc.extend(this.binder.id, inType);
-        const scopes2 = {...scopes, tc: tc2};
+    }
+    toString() {
+        const input = this.inType ? `${this.binder.name} : ${this.inType.toString()}` : this.binder.name;
+        return `(${input}) => { ${this.body.toString()} }`;
+    }
+    check(scopes: Scopes) {
+        // when no annotation is supplied, create an unknown small type
+        // (TODO: revisit this once I have universe-level metavariables working)
+        const inType = this.inType ? this.inType.check(scopes) : Metavariable.fresh(new Universe(0), scopes);
+        const ev = inType.evaluate(scopes.vc);
+        const inputSort = ev.type(scopes.vc).whnf(scopes);
+        if(!(inputSort instanceof Universe)) {
+            throw new Error(`Expected input type to be a type, but it was ${ev.toString()}`);
+        }
+        const neutral = new Variable(this.binder, inType);
+        const scopes2: Scopes = {
+            ...scopes,
+            tc: scopes.tc.extend(this.binder.id, inType),
+            vc: scopes.vc.extend(this.binder.id, neutral)
+        };
         const body = this.body.check(scopes2);
         return new Pi(this.binder, inType, body);
+    }
+    verify(scopes: Scopes, expectedType: Term) {
+        const expected = expectedType.whnf(scopes);
+        if(!(expected instanceof PiType)) {
+            return super.verify(scopes, expectedType);
+        }
+        // if the expected type is a `PiType`, compare it with the actual type to see if I can find
+        // any information about the parameter type
+        let checked: Term | undefined;
+        let failure: string | undefined;
+        const success = scopes.mc.transaction(() => {
+            const domain = expected.inType.evaluate(scopes.vc);
+            if(this.inType != undefined) {
+                const annotatedDomain = this.inType.check(scopes).evaluate(scopes.vc);
+                const domainSort = annotatedDomain.type(scopes.vc).whnf(scopes);
+                if(!(domainSort instanceof Universe)) {
+                    failure = `Expected input type to be a type, but it was ${annotatedDomain.toString()}`;
+                    return false;
+                }
+                if(!annotatedDomain.unify(domain, scopes)) {
+                    failure = `Function parameter has type ${annotatedDomain.toString()}, but the expected type requires ${domain.toString()}`;
+                    return false;
+                }
+            }
+            const neutral = new Variable(this.binder, domain);
+            const expectedBodyType = expected.outType.apply(neutral);
+            const bodyScopes: Scopes = {
+                ...scopes,
+                tc: scopes.tc.extend(this.binder.id, domain),
+                vc: scopes.vc.extend(this.binder.id, neutral)
+            };
+            const body = this.body.verify(bodyScopes, expectedBodyType);
+            checked = new Pi(this.binder, domain, body);
+            return true;
+        });
+        if(!success || checked == undefined) {
+            throw new Error(failure ?? `Checking ${this.toString()} against ${expectedType.toString()} failed`);
+        }
+        return checked;
     }
 }
 
@@ -637,11 +722,9 @@ class CallExpr extends Expression {
     constructor(public func: Expression, public arg: Expression) { super(); }
     toString() { return `(${this.func.toString()}) (${this.arg.toString()})`; }
     check(scopes: Scopes) {
-        const func = this.func.check(scopes), arg = this.arg.check(scopes);
-        const ftype = func.type(scopes.vc), atype = arg.type(scopes.vc);
+        const func = this.func.check(scopes), ftype = func.type(scopes.vc).whnf(scopes);
         if(!(ftype instanceof PiType)) throw new Error(`Expected to call a function, but it was ${func.toString()}`);
-        if(!atype.isDefEq(ftype.inType, scopes)) throw new Error(`Supplied type (${atype.toString()}) does not match required type (${ftype.inType.toString()})`);
-        return new Call(func, arg);
+        return new Call(func, this.arg.verify(scopes, ftype.inType));
     }
 }
 
@@ -1218,3 +1301,54 @@ test(
     "application reduces through a solved function metavariable",
     application.whnf(binding.scopes).isDefEq(binding.variable, binding.scopes)
 );
+
+// tests to infer types and decide whether they are fully constrained or underconstrained.
+interface InferenceResult { term: Term; type: Term;}
+function inferExpression(expression: Expression, scopes: Scopes): InferenceResult {
+    const snapshot = scopes.mc.snapshot();
+    try {
+        const term = expression.check(scopes), type = term.type(scopes.vc).whnf(scopes);
+        const unresolved = scopes.mc.findUnsolvedMetavariables([term, type]);
+        if(unresolved.length) {
+            const details = unresolved.map(meta => `${meta.toString()} : ${meta.expectedType.toString()}`).join(", ");
+            throw new Error(`some metavariables weren't solved in ${expression.toString()}: ${details}`);
+        }
+        return {term, type};
+    } catch (error) {
+        scopes.mc.restore(snapshot);
+        throw error;
+    }
+}
+
+// type inference tests
+const inferenceScopes: Scopes = {...scopes, mc: new MetaContext()};
+
+// create a simple type and a value of that type
+const natName = new Name("Nat");
+const zeroName = new Name("zero");
+const natBinding = bindNew(inferenceScopes, natName, new Universe(0));
+const zeroBinding = bindNew(natBinding.scopes, zeroName, natBinding.variable);
+const inferredIdentity = (x => new PiExpr(x, new IdExpr(x)))(new Name("x"));
+const identityAppliedToZero = new CallExpr(inferredIdentity, new IdExpr(zeroName));
+const inferredApplication = inferExpression(identityAppliedToZero, zeroBinding.scopes);
+test(
+    "application infers an unannotated function parameter",
+    inferredApplication.type.isDefEq(natBinding.variable, zeroBinding.scopes)
+);
+
+expectThrows("standalone unannotated identity is underconstrained", () => {
+    const y = new Name("y");
+    inferExpression(new PiExpr(y, new IdExpr(y)), zeroBinding.scopes);
+});
+
+const expectedNatToNat = new PiTypeExpr(new Name("n"), new IdExpr(natName), new IdExpr(natName)).check(zeroBinding.scopes);
+
+const checkedIdentity = (y => new PiExpr(y, new IdExpr(y)))(new Name("y")).verify(zeroBinding.scopes, expectedNatToNat);
+test(
+    "unannotated identity checks against Nat -> Nat",
+    checkedIdentity.type(zeroBinding.scopes.vc).isDefEq(expectedNatToNat, zeroBinding.scopes)
+);
+
+expectThrows("lambda body must match its expected codomain", () => {
+    new PiExpr(new Name("bad"), new IdExpr(natName)).verify(zeroBinding.scopes, expectedNatToNat);
+});
