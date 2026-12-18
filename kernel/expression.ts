@@ -1,4 +1,4 @@
-import { Call, ClosedPiType, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term";
+import { Call, ClosedPiType, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
 
 /** expressions, one of the fundamental parts of the language. this is the part that is directly written. */
 export abstract class Expression {
@@ -113,7 +113,7 @@ export class PiExpr extends Expression {
         const body = this.body.check(scopes2);
         return new Pi(this.binder, inType, body);
     }
-    verify(scopes: Scopes, expectedType: Term) {
+    override verify(scopes: Scopes, expectedType: Term) {
         const expected = expectedType.whnf(scopes);
         if(!(expected instanceof PiType)) {
             return super.verify(scopes, expectedType);

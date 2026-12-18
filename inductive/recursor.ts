@@ -1,6 +1,6 @@
-import { Expression } from "../kernel/expression";
-import { Call, Name, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term";
-import { applyInductiveMotive, Inductive, InductiveDefinition, InductiveTypeValue, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive";
+import { Expression } from "../kernel/expression.js";
+import { Call, Name, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { applyInductiveMotive, Inductive, InductiveDefinition, InductiveTypeValue, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
 
 /** inductive recursion!! very fancy (but also complicated) */
 export class InductiveRec extends Term {
@@ -87,7 +87,7 @@ export class InductiveRec extends Term {
         }
         return resultType;
     }
-    evaluate(vc: ValueContext) {
+    override evaluate(vc: ValueContext) {
         const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
         const motive = this.motive.evaluate(vc);
         const cases = new Map([...this.cases].map(([id, value]) => [id, value.evaluate(vc)]));
@@ -95,7 +95,7 @@ export class InductiveRec extends Term {
         if(parameters.every((x, i) => x == this.parameters[i]) && motive == this.motive && [...cases].every(([id, value]) => value == this.cases.get(id)) && variable == this.variable) return this;
         return new InductiveRec(this.definition, parameters, motive, cases, variable);
     }
-    evaluateIn(scopes: Scopes) {
+    override evaluateIn(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
         const motive = this.motive.evaluateIn(scopes);
         const cases = new Map([...this.cases].map(([id, value]) => [id, value.evaluateIn(scopes)]));
@@ -104,7 +104,7 @@ export class InductiveRec extends Term {
             [...cases].every(([id, value]) => value == this.cases.get(id)) && variable == this.variable) return this;
         return new InductiveRec(this.definition, parameters, motive, cases, variable);
     }
-    whnf(scopes: Scopes) {
+    override whnf(scopes: Scopes) {
         const variable = this.variable.whnf(scopes);
         if(!(variable instanceof Inductive) || variable.definition != this.definition) {
             return variable == this.variable
@@ -146,7 +146,7 @@ export class InductiveRec extends Term {
             this.cases.get(constructor.name.id)!.isDefEq(right.cases.get(constructor.name.id)!, scopes)
         );
     }
-    unifyInner(right: Term, scopes: Scopes) {
+    override unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof InductiveRec) || this.definition != right.definition) return false;
         if(!unifyTermArrays(this.parameters, right.parameters, scopes) ||
             !this.motive.unify(right.motive, scopes) ||
@@ -155,7 +155,7 @@ export class InductiveRec extends Term {
             this.cases.get(constructor.name.id)!.unify(right.cases.get(constructor.name.id)!, scopes)
         );
     }
-    normalize(scopes: Scopes): Term {
+    override normalize(scopes: Scopes): Term {
         const parameters = this.parameters.map(parameter => parameter.normalize(scopes));
         const motive = this.motive.normalize(scopes);
         const cases = new Map([...this.cases].map(([id, value]) => [id, value.normalize(scopes)]));

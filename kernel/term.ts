@@ -68,7 +68,7 @@ export class Universe extends Term {
         return left instanceof Universe && right instanceof Universe && left.level == right.level;
     }
     type() { return new Universe(this.level + 1); }
-    normalize() { return this; }
+    override normalize() { return this; }
 }
 
 /** the type context stores variables and their assigned types. */
@@ -110,7 +110,7 @@ export class MetaContext {
         if(start == target) return true;
         if(visited.has(start)) return false;
         visited.add(start);
-        return (this.dependencies.get(start)?.values() ?? []).some(d => this.dependsOn(d, target, visited));
+        return Array.from(this.dependencies.get(start)?.values() ?? []).some(d => this.dependsOn(d, target, visited));
     }
     dependenciesOf(id: symbol): ReadonlySet<symbol> {
         return this.dependencies.get(id) ?? new Set();
@@ -120,7 +120,7 @@ export class MetaContext {
         const id = meta.name.id;
         if(this.declarations.get(id) != meta) return false;
         if(this.map.has(id)) return false;
-        if(solution.freeVariables.values().some(vid => !meta.localTC.has(vid))) return false;
+        if(Array.from(solution.freeVariables.values()).some(vid => !meta.localTC.has(vid))) return false;
         for(const dependency of solution.dependencies) {
             const dependencyMeta = this.declarations.get(dependency);
             if(this.dependsOn(dependency, id)) return false;
@@ -205,7 +205,7 @@ export class Metavariable extends Term {
     toString() { return "?" + this.name.name; }
     isDefEq(other: Term) { return other instanceof Metavariable && this.name.id == other.name.id; }
     type() { return this.expectedType; }
-    whnf(scopes: Scopes) {
+    override whnf(scopes: Scopes) {
         const id = this.name.id, solution = scopes.mc.get(id);
         if(solution == undefined) return this;
         const declaration = scopes.mc.getDeclaration(id);
@@ -248,7 +248,7 @@ export class Variable extends Term {
         return left.isDefEq(right, scopes);
     }
     type(scopes: Scopes) { return this.declaredType.evaluateIn(scopes); }
-    evaluate(vc: ValueContext): Term { return vc.get(this.name.id) ?? this; }
+    override evaluate(vc: ValueContext): Term { return vc.get(this.name.id) ?? this; }
     /** add this variable and its types to the scope list */
     addTo(scopes: Scopes): Scopes {
         return {
@@ -257,12 +257,12 @@ export class Variable extends Term {
             vc: scopes.vc.extend(this.name.id, this)
         };
     }
-    whnf(scopes: Scopes): Term {
+    override whnf(scopes: Scopes): Term {
         const id = this.name.id, value = this.evaluateIn(scopes);
         if(value == this || (value instanceof Variable && value.name.id == id)) return value;
         else return value.whnf(scopes);
     }
-    normalize(scopes: Scopes): Term {
+    override normalize(scopes: Scopes): Term {
         const head = this.whnf(scopes);
         if(head instanceof Variable && head.name.id == this.name.id) return head;
         return head.normalize(scopes);
@@ -393,8 +393,8 @@ export class PiType extends Term {
         return leftCodomain.isDefEq(rightCodomain, scopes2);
     }
     type(scopes: Scopes) { return this.universeSort(scopes); }
-    evaluate(vc: ValueContext) { return this.evaluateIn({...this.outType.scopes, vc}); }
-    evaluateIn(scopes: Scopes) {
+    override evaluate(vc: ValueContext) { return this.evaluateIn({...this.outType.scopes, vc}); }
+    override evaluateIn(scopes: Scopes) {
         const capturedScopes: Scopes = {...this.outType.scopes, ...scopes};
         return new ClosedPiType(
             this.binder,
@@ -410,7 +410,7 @@ export class PiType extends Term {
             this.implicit
         );
     }
-    normalize(scopes: Scopes) {
+    override normalize(scopes: Scopes) {
         const baseScopes = this.outType.scopes;
         const normalizedInput = this.inType.normalize(baseScopes);
         const normalizedOutput = new TypeClosure(
@@ -425,7 +425,7 @@ export class PiType extends Term {
         );
         return new PiType(this.binder, normalizedInput, normalizedOutput, this.implicit);
     }
-    unifyInner(right: Term, scopes: Scopes) {
+    override unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof PiType)) return false;
         else if(!this.inType.unify(right.inType, scopes)) return false;
         const fresh = new Variable(new Name("unifier"), this.inType);
@@ -447,14 +447,14 @@ export class ClosedPiType extends PiType {
             binder.id
         );
     }
-    get dependencies() { return this.capturedMetadata.dependencies; }
-    get freeVariables() { return this.capturedMetadata.freeVariables; }
-    type(scopes: Scopes) {
+    override get dependencies() { return this.capturedMetadata.dependencies; }
+    override get freeVariables() { return this.capturedMetadata.freeVariables; }
+    override type(scopes: Scopes) {
         return this.universeSort({...scopes, ...this.myScopes, mc: scopes.mc});
     }
-    evaluate() { return this; }
-    evaluateIn() { return this; }
-    normalize(scopes: Scopes) {
+    override evaluate() { return this; }
+    override evaluateIn() { return this; }
+    override normalize(scopes: Scopes) {
         const baseScopes = {...scopes, ...this.myScopes, mc: scopes.mc};
         const normalizedInput = this.inType.normalize(baseScopes);
         const normalizedOutput = new TypeClosure(
@@ -475,7 +475,7 @@ export class Pi extends Term {
     constructor(public binder: Name, public inType: Term, public body: Term, public implicit = false) {
         super();
         this.ownDependencies = new Set([...this.inType.dependencies, ...this.body.dependencies]);
-        this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.body.freeVariables.values().filter(x => x != this.binder.id)]);
+        this.ownFreeVars = new Set([...this.inType.freeVariables, ...Array.from(this.body.freeVariables.values()).filter(x => x != this.binder.id)]);
     }
     get dependencies() { return this.ownDependencies; }
     get freeVariables() { return this.ownFreeVars; }
@@ -506,13 +506,13 @@ export class Pi extends Term {
         return new Closure(this.binder, env => this.body.evaluate(env), fallbackCtx, this.body);
     }
     /** prefer `evaluateIn` when possible. */
-    evaluate(vc: ValueContext) {
+    override evaluate(vc: ValueContext) {
         return this.evaluateIn({tc: new TypeContext(), vc, mc: new MetaContext()});
     }
-    evaluateIn(scopes: Scopes) {
+    override evaluateIn(scopes: Scopes) {
         return new ClosedPi(this.binder, this.inType.evaluate(scopes.vc), this.body, scopes, this.implicit);
     }
-    normalize(scopes: Scopes) {
+    override normalize(scopes: Scopes) {
         const baseCtx = scopes.vc;
         const localScopes = {...scopes, vc: baseCtx};
         const normalizedInput = this.inType.normalize(localScopes);
@@ -521,7 +521,7 @@ export class Pi extends Term {
         const normalizedBody = this.body.normalize({...scopes, vc: bodyCtx});
         return new Pi(this.binder, normalizedInput, normalizedBody, this.implicit);
     }
-    unifyInner(right: Term, scopes: Scopes) {
+    override unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof Pi)) return false;
         else if(!this.inType.unify(right.inType, scopes)) return false;
         const fresh = new Variable(new Name("unifier"), this.inType);
@@ -545,10 +545,10 @@ export class ClosedPi extends Pi {
             binder.id
         );
     }
-    toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
-    get dependencies() { return this.capturedMetadata.dependencies; }
-    get freeVariables() { return this.capturedMetadata.freeVariables; }
-    type(scopes: Scopes) {
+    override toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
+    override get dependencies() { return this.capturedMetadata.dependencies; }
+    override get freeVariables() { return this.capturedMetadata.freeVariables; }
+    override type(scopes: Scopes) {
         const capturedScopes: Scopes = {...this.myScopes, mc: scopes.mc};
         const domain = this.inType;
         const outType = new TypeClosure(
@@ -560,12 +560,12 @@ export class ClosedPi extends Pi {
         );
         return new ClosedPiType(this.binder, domain, outType, capturedScopes, this.implicit);
     }
-    closure() {
+    override closure() {
         return new Closure(this.binder, env => this.body.evaluate(env), this.myScopes.vc, this.body);
     }
-    evaluate() { return this; }
-    evaluateIn() { return this; } // for some reason this is necessary to avoid a stack overflow
-    normalize(scopes: Scopes) {
+    override evaluate() { return this; }
+    override evaluateIn() { return this; } // for some reason this is necessary to avoid a stack overflow
+    override normalize(scopes: Scopes) {
         const baseScopes: Scopes = {...this.myScopes, mc: scopes.mc };
         const normalizedInput = this.inType.normalize(baseScopes);
         const neutral = new Variable(this.binder, normalizedInput);
@@ -603,13 +603,13 @@ export class Call extends Term {
         const capturedScopes: Scopes = {...functionType.outType.scopes, mc: scopes.mc};
         return functionType.outType.apply(this.arg.evaluateIn(scopes), capturedScopes);
     }
-    evaluate(vc: ValueContext) {
+    override evaluate(vc: ValueContext) {
         const func = this.func.evaluate(vc);
         const arg = this.arg.evaluate(vc);
         if(func instanceof ClosedPi) return func.closure().apply(arg);
         else return new Call(func, arg);
     }
-    whnf(scopes: Scopes): Term {
+    override whnf(scopes: Scopes): Term {
         const func = this.func.whnf(scopes);
         if(func instanceof ClosedPi) {
             const argument = this.arg.evaluateIn(scopes);
@@ -621,12 +621,12 @@ export class Call extends Term {
         // otherwise the application is neutral/irreducible
         else return new Call(func, this.arg);
     }
-    normalize(scopes: Scopes) {
+    override normalize(scopes: Scopes) {
         const head = this.whnf(scopes);
         if(head instanceof Call) return new Call(head.func.normalize(scopes), head.arg.normalize(scopes));
         else return head.normalize(scopes);
     }
-    unifyInner(right: Term, scopes: Scopes) {
+    override unifyInner(right: Term, scopes: Scopes) {
         return right instanceof Call && this.func.unify(right.func, scopes) && this.arg.unify(right.arg, scopes);
     }
 }

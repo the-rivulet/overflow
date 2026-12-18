@@ -1,4 +1,4 @@
-import { Call, Metavariable, Name, Pi, PiType, Scopes, Term, TermMetadata, TypeClosure, Universe, ValueContext, Variable } from "../kernel/term";
+import { Call, Metavariable, Name, Pi, PiType, Scopes, Term, TermMetadata, TypeClosure, Universe, ValueContext, Variable } from "../kernel/term.js";
 
 // inductive types! these are seriously complicated!
 
@@ -112,7 +112,7 @@ export class InductiveTypeValue extends Term {
             : this.definition.name.name;
     }
     type() { return new Universe(this.definition.universeLevel); }
-    evaluate(vc: ValueContext) {
+    override evaluate(vc: ValueContext) {
         const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
         const indices = this.indices.map(index => index.evaluate(vc));
         return parameters.every((term, i) => term == this.parameters[i]) &&
@@ -120,7 +120,7 @@ export class InductiveTypeValue extends Term {
             ? this
             : new InductiveTypeValue(this.definition, parameters, indices);
     }
-    evaluateIn(scopes: Scopes) {
+    override evaluateIn(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
         const indices = this.indices.map(index => index.evaluateIn(scopes));
         return parameters.every((term, i) => term == this.parameters[i]) &&
@@ -136,13 +136,13 @@ export class InductiveTypeValue extends Term {
             termsAreDefEq(this.parameters, right.parameters, scopes) &&
             termsAreDefEq(this.indices, right.indices, scopes);
     }
-    unifyInner(right: Term, scopes: Scopes) {
+    override unifyInner(right: Term, scopes: Scopes) {
         return right instanceof InductiveTypeValue &&
             this.definition == right.definition &&
             unifyTermArrays(this.parameters, right.parameters, scopes) &&
             unifyTermArrays(this.indices, right.indices, scopes);
     }
-    normalize(scopes: Scopes) {
+    override normalize(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.normalize(scopes));
         const indices = this.indices.map(index => index.normalize(scopes));
         return parameters.every((term, i) => term == this.parameters[i]) &&
@@ -188,7 +188,7 @@ export class Inductive extends Term {
             this.resultIndices.map(index => index.evaluateIn(scopes))
         );
     }
-    evaluate(vc: ValueContext) {
+    override evaluate(vc: ValueContext) {
         const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
         const fields = this.fields.map(field => field.evaluate(vc));
         const resultIndices = this.resultIndices.map(index => index.evaluate(vc));
@@ -198,7 +198,7 @@ export class Inductive extends Term {
             ? this
             : new Inductive(this.definition, this.constructorDefinition, parameters, fields, resultIndices);
     }
-    evaluateIn(scopes: Scopes) {
+    override evaluateIn(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
         const fields = this.fields.map(field => field.evaluateIn(scopes));
         const resultIndices = this.resultIndices.map(index => index.evaluateIn(scopes));
@@ -218,7 +218,7 @@ export class Inductive extends Term {
             termsAreDefEq(this.fields, right.fields, scopes) &&
             termsAreDefEq(this.resultIndices, right.resultIndices, scopes);
     }
-    unifyInner(right: Term, scopes: Scopes) {
+    override unifyInner(right: Term, scopes: Scopes) {
         return right instanceof Inductive &&
             this.definition == right.definition &&
             this.constructorDefinition == right.constructorDefinition &&
@@ -226,7 +226,7 @@ export class Inductive extends Term {
             unifyTermArrays(this.fields, right.fields, scopes) &&
             unifyTermArrays(this.resultIndices, right.resultIndices, scopes);
     }
-    normalize(scopes: Scopes) {
+    override normalize(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.normalize(scopes));
         const fields = this.fields.map(field => field.normalize(scopes));
         const resultIndices = this.resultIndices.map(index => index.normalize(scopes));

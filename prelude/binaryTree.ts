@@ -1,5 +1,5 @@
-import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive";
-import { Name, Scopes } from "../kernel/term";
+import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive.js";
+import { Name, Scopes } from "../kernel/term.js";
 
 // oh no, binary trees
 export const treeLeafCons: ConstructorDefinition = {name: new Name("leaf"), fields: []};

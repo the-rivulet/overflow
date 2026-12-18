@@ -1,5 +1,5 @@
-import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive";
-import { Name, Scopes } from "../kernel/term";
+import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive.js";
+import { Name, Scopes } from "../kernel/term.js";
 
 export const falseCons: ConstructorDefinition = {name: new Name("false"), fields: []};
 export const trueCons: ConstructorDefinition = {name: new Name("true"), fields: []};

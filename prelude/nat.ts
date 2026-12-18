@@ -1,5 +1,5 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive";
-import { Name, Scopes, Term } from "../kernel/term";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive.js";
+import { Name, Scopes, Term } from "../kernel/term.js";
 
 export const zeroCons: ConstructorDefinition = {name: new Name("zero"), fields: []};
 export const succCons: ConstructorDefinition = {name: new Name("succ"), fields: [{

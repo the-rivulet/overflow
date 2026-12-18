@@ -1,6 +1,6 @@
-import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive";
-import { Name, Scopes, Universe } from "../kernel/term";
-import { natType, successor, zero } from "./nat";
+import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { Name, Scopes, Universe } from "../kernel/term.js";
+import { natType, successor, zero } from "./nat.js";
 
 // final boss: index parameters
 const vecParameterName = new Name("A");

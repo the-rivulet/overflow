@@ -1,33 +1,30 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive";
-import { InductiveRec, InductiveRecExpr } from "../inductive/recursor";
-import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression";
-import { Call, ClosedPi, ClosedPiType, Closure, MetaContext, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term";
-import { installBinaryTree, treeDefinition, treeLeafCons, treeNodeCons } from "../prelude/binaryTree";
-import { boolDefinition, falseCons, installBool, trueCons } from "../prelude/bool";
-import { installNat, natDefinition, natType, succCons, successor, zero, zeroCons } from "../prelude/nat";
-import { headCons, nilCons, vecDefinition } from "../prelude/vec";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { InductiveRec, InductiveRecExpr } from "../inductive/recursor.js";
+import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
+import { Call, ClosedPi, ClosedPiType, Closure, MetaContext, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { installBinaryTree, treeDefinition, treeLeafCons, treeNodeCons } from "../prelude/binaryTree.js";
+import { boolDefinition, falseCons, installBool, trueCons } from "../prelude/bool.js";
+import { installNat, natDefinition, natType, succCons, successor, zero, zeroCons } from "../prelude/nat.js";
+import { headCons, nilCons, vecDefinition } from "../prelude/vec.js";
+import { describe, expect, it } from "vitest";
 
 const scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
 
 // the simplest "test" function imaginable
-function test(description: string, condition: (boolean | (() => boolean))) {
-    try {
-        const result = typeof condition == "function" ? condition() : condition;
-        if(result) console.info(`test passed: ${description}`);
-        else console.warn(`test failed: ${description}`);
-    } catch(e) {
-        console.warn(`test failed: ${description} (threw an error: ${e?.toString()})`);
-    }
+function test(description: string, condition: boolean | (() => boolean)) {
+    it(description, () => {
+        const result = typeof condition === "function" ? condition() : condition;
+        expect(result).toBe(true);
+    });
 }
 
 // ensuring that the type checker does not allow incorrect expressions
 function expectThrows(description: string, action: () => unknown) {
-    let didThrow = false, thrown: unknown;
-    try { thrown = action(); } catch(error) { didThrow = true; thrown = error; }
-    if(!didThrow) console.warn(`${description} (expected an error, got ${thrown?.toString()})`);
-    if(!(thrown instanceof Error)) console.warn(`${description} (threw a non-Error value: ${thrown?.toString()})`);
-    else console.info(`test passed: ${description}`);
+    it(description, () => {
+        expect(action).toThrow(Error);
+    });
 }
+
 expectThrows("cannot apply a universe", () => {
     new CallExpr(new UniverseExpr(0), new UniverseExpr(0)).check(scopes);
 });
@@ -51,16 +48,17 @@ expectThrows("function type codomain must be a type", () => {
 });
 
 // definitional equality tests
-function testDefEq(description: string, left: Term, right: Term, testScopes: Scopes, expected: boolean) {
-    try {
-        const forward = left.isDefEq(right, testScopes);
-        const backward = right.isDefEq(left, testScopes);
-        if(forward != expected || backward != expected) {
-            console.warn(`test failed: ${description} (expected ${expected}, got ltr ${forward}, rtl ${backward})`);
-        } else console.info(`test passed: ${description}`);
-    } catch (e) {
-        console.warn(`test failed: ${description} (threw an error: ${e?.toString()})`);
-    }
+function testDefEq(
+    description: string,
+    left: Term,
+    right: Term,
+    testScopes: Scopes,
+    expected: boolean
+) {
+    it(description, () => {
+        expect(left.isDefEq(right, testScopes)).toBe(expected);
+        expect(right.isDefEq(left, testScopes)).toBe(expected);
+    });
 }
 
 // utility function for creating a new variable and then adding it to an environment
@@ -118,8 +116,7 @@ const polymorphicIdentity = ((A, x) => new PiExpr(
     new PiExpr(x, new IdExpr(A), new IdExpr(x))
 ))(new Name("A"), new Name("x")).check(scopes);
 const outerValue = polymorphicIdentity.evaluateIn(scopes);
-if(!(outerValue instanceof ClosedPi)) console.warn("test failed: polymorphic identity evaluates to ClosedPi");
-else console.info("test passed: polymorphic identity evaluates to ClosedPi");
+it("polymorphic identity evaluates to ClosedPi", () => expect(outerValue instanceof ClosedPi, "polymorphic identity evaluates to ClosedPi").toBe(true));
 
 const identityAtType0 = outerValue.closure().apply(new Universe(0));
 const identityAtType0Again = outerValue.closure().apply(new Universe(0));
@@ -165,24 +162,19 @@ testDefEq("nested functions distinguish different captured binders", nestedFunct
 const capturedFunction = nestedFunction1.evaluateIn(scopes);
 
 // specialization!
-if(!(capturedFunction instanceof ClosedPi)) {
-    console.warn("test failed: capture function evaluates to ClosedPi");
-} else {
-    console.info("test passed: capture function evaluates to ClosedPi");
-    const functionAfterA = capturedFunction.closure().apply(new Universe());
-    if(!(functionAfterA instanceof ClosedPi)) {
-        console.warn("test failed: first nested closure evaluates to ClosedPi");
-    } else {
-        console.info("test passed: first nested closure evaluates to ClosedPi");
-        const neutralX1 = bindNew(scopes, new Name("x1"), new Universe());
-        const neutralX2 = bindNew(neutralX1.scopes, new Name("x2"), new Universe());
-        const closureX1 = functionAfterA.closure().apply(neutralX1.variable);
-        const closureX1Again = functionAfterA.closure().apply(neutralX1.variable);
-        const closureX2 = functionAfterA.closure().apply(neutralX2.variable);
-        testDefEq("closures capturing the same neutral value are equal", closureX1, closureX1Again, neutralX2.scopes, true);
-        testDefEq("closures capturing different neutral values are unequal", closureX1, closureX2, neutralX2.scopes, false);
-    }
-}
+describe("capturing a function works", () => {
+    expect(capturedFunction).toBeInstanceOf(ClosedPi);
+    const functionAfterA = (capturedFunction as ClosedPi).closure().apply(new Universe());
+    expect(functionAfterA).toBeInstanceOf(ClosedPi);
+    const nestedClosure = functionAfterA as ClosedPi;
+    const neutralX1 = bindNew(scopes, new Name("x1"), new Universe());
+    const neutralX2 = bindNew(neutralX1.scopes, new Name("x2"), new Universe());
+    const closureX1 = nestedClosure.closure().apply(neutralX1.variable);
+    const closureX1Again = nestedClosure.closure().apply(neutralX1.variable);
+    const closureX2 = nestedClosure.closure().apply(neutralX2.variable);
+    testDefEq("closures capturing the same neutral value are equal", closureX1, closureX1Again, neutralX2.scopes, true);
+    testDefEq("closures capturing different neutral values are unequal", closureX1, closureX2, neutralX2.scopes, false);
+});
 
 const fName = new Name("f"), aName = new Name("a"), bName = new Name("b");
 const fType = new PiTypeExpr(new Name("z"), new UniverseExpr(0), new UniverseExpr(0)).check(scopes);
@@ -200,12 +192,8 @@ testDefEq("beta-reduced arguments still distinguish different variables", fDoubl
 
 // utility function to ensure that re-applying `whnf` doesn't do anything special
 function testWhnfIdempotence(description: string, term: Term, testScopes: Scopes) {
-    try {
-        const once = term.whnf(testScopes), twice = once.whnf(testScopes);
-        test(description, once.constructor == twice.constructor && once.isDefEq(twice, testScopes) && twice.isDefEq(once, testScopes));
-    } catch(e) {
-        console.warn(`test failed: ${description} (threw an error: ${e?.toString()})`);
-    }
+    const once = term.whnf(testScopes), twice = once.whnf(testScopes);
+    test(description, once.constructor == twice.constructor && once.isDefEq(twice, testScopes) && twice.isDefEq(once, testScopes));
 }
 
 testWhnfIdempotence("WHNF is idempotent on universes", new Universe(0), scopes);
@@ -237,29 +225,26 @@ const replacementD = bindNew(capturedC.scopes, new Name("D"), new Universe(0));
 const originalVC = replacementD.scopes.vc;
 const functionTerm = (x => new PiExpr(x, new UniverseExpr(0), new IdExpr(capturedC.variable.name)))(new Name("x")).check(replacementD.scopes);
 const evaluatedFunction = functionTerm.evaluate(originalVC);
-if(!(evaluatedFunction instanceof ClosedPi)) {
-    console.warn("test failed: evaluated function is a ClosedPi");
-} else {
-    console.info("test passed: evaluated function is a ClosedPi");
+
+describe("function evaluates to a ClosedPi", () => {
+    expect(evaluatedFunction).toBeInstanceOf(ClosedPi);
     test("ClosedPi evaluation preserves object identity", evaluatedFunction.evaluate() == evaluatedFunction);
     test("ClosedPi preserves its original captured environment", evaluatedFunction.myScopes.vc == originalVC);
     // applying the function should still return C, not D.
     const functionResult = evaluatedFunction.closure().apply(replacementD.variable);
     test("ClosedPi applications use the original captured environment", functionResult instanceof Variable && functionResult.name.id == capturedC.variable.name.id);
-}
+});
 
 const functionTypeTerm = (y => new PiTypeExpr(y, new UniverseExpr(0), new IdExpr(capturedC.variable.name)))(new Name("y")).check(replacementD.scopes);
 const evaluatedFunctionType = functionTypeTerm.evaluate(originalVC);
-if(!(evaluatedFunctionType instanceof ClosedPiType)) {
-    console.warn("test failed: evaluated function is a ClosedPi (part 2)");
-} else {
-    console.info("test passed: evaluated function is a ClosedPi (part 2)");
+describe("function evaluates to a ClosedPi (part 2)", () => {
+    expect(evaluatedFunctionType).toBeInstanceOf(ClosedPiType);
     test("ClosedPiType evaluation preserves object identity", evaluatedFunctionType.evaluate() == evaluatedFunctionType);
     test("ClosedPiType preserves its original captured environment", evaluatedFunctionType.myScopes.vc == originalVC);
     const probe = new Variable(new Name("probe"), new Universe(0));
     const codomain = evaluatedFunctionType.outType.apply(probe);
     test("ClosedPiType codomain uses the original captured environment", codomain instanceof Variable && codomain.name.id == capturedC.variable.name.id);
-}
+});
 
 /** helper function for checking if a term is 'beta-normal'. basically, false if `normalize` would do anything */
 function isBetaNormal(term: Term, scopes: Scopes): boolean {
@@ -295,17 +280,9 @@ function isBetaNormal(term: Term, scopes: Scopes): boolean {
     return true;
 }
 function normalizeAndCheck(description: string, input: Term, expected: Term, testScopes: Scopes) {
-    try {
-        const result = input.normalize(testScopes);
-        test(
-            description,
-            isBetaNormal(result, testScopes) && result.isDefEq(expected, testScopes) && expected.isDefEq(result, testScopes)
-        );
-        return result;
-    } catch(e) {
-        console.warn(`test failed: ${description} (threw an error: ${e?.toString()})`);
-        return undefined;
-    }
+    const result = input.normalize(testScopes);
+    test(description, isBetaNormal(result, testScopes) && result.isDefEq(expected, testScopes) && expected.isDefEq(result, testScopes));
+    return result;
 }
 
 const aSymbol = new Name("a");
