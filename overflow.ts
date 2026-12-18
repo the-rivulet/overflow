@@ -1,4 +1,4 @@
-console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.7.0`);
+console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.7.1`);
 
 /** names. every name stores a string (for me to read) and a symbol (for programs to read).
 the symbols are useful when I want to avoid accidentally causing name collisions. */
@@ -17,8 +17,9 @@ abstract class Expression {
     verify(scopes: Scopes, expectedType: Term): Term {
         const checked = this.check(scopes);
         const actualType = checked.type(scopes);
-        if(!actualType.tryUnify(expectedType, scopes)) throw new Error("Expression does not have the expected type");
-        return checked;
+        if(!actualType.tryUnify(expectedType, scopes)) {
+            throw new Error(`Expected an expression of type ${expectedType.toString()}, but it was ${actualType.toString()}`);
+        } else return checked;
     }
 }
 
@@ -373,6 +374,18 @@ class TypeClosure implements TermMetadata {
     onVariable(neutral: Variable, baseScopes = this.scopes) { return this.apply(neutral, baseScopes); }
 }
 
+/** this helper "un-implicits" a function, inserting metavariables for its implicit arguments until there are none left */
+function insertLeadingImplicitArguments(term: Term, scopes: Scopes) {
+    let result = term;
+    while(true) {
+        const functionType = result.type(scopes).whnf(scopes);
+        if(!(functionType instanceof PiType) || !functionType.implicit) return result;
+        const implicitType = functionType.inType.evaluateIn(scopes);
+        const implicitArgument = Metavariable.fresh(implicitType, scopes);
+        result = new Call(result, implicitArgument);
+    }
+}
+
 /** an expression for referencing a variable. */
 class IdExpr extends Expression {
     constructor(public variable: Name) { super(); }
@@ -380,13 +393,13 @@ class IdExpr extends Expression {
     check(scopes: Scopes) {
         const t = scopes.tc.get(this.variable.id);
         if(t == undefined) throw new Error(`Dereferencing ${this.variable.name} failed`);
-        return new Variable(this.variable, t);
+        return insertLeadingImplicitArguments(new Variable(this.variable, t), scopes);
     }
 }
 
 /** dependent function types. they're functions where the output type depends on the input term... */
 class PiType extends Term {
-    protected universeSort(scopes: Scopes): Universe {
+    protected universeSort(scopes: Scopes) {
         const baseScopes = this.outType.scopes;
         const currentScopes: Scopes = {
             ...baseScopes,
@@ -409,7 +422,7 @@ class PiType extends Term {
     }
     ownDependencies: ReadonlySet<symbol>;
     ownFreeVars: ReadonlySet<symbol>;
-    constructor(public binder: Name, public inType: Term, public outType: TypeClosure) {
+    constructor(public binder: Name, public inType: Term, public outType: TypeClosure, public implicit = false) {
         super();
         this.ownDependencies = new Set([...this.inType.dependencies, ...this.outType.dependencies]);
         this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.outType.freeVariables]);
@@ -441,7 +454,8 @@ class PiType extends Term {
                 capturedScopes,
                 this.outType
             ),
-            capturedScopes
+            capturedScopes,
+            this.implicit
         );
     }
     normalize(scopes: Scopes) {
@@ -457,7 +471,7 @@ class PiType extends Term {
             baseScopes,
             this.outType
         );
-        return new PiType(this.binder, normalizedInput, normalizedOutput);
+        return new PiType(this.binder, normalizedInput, normalizedOutput, this.implicit);
     }
     unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof PiType)) return false;
@@ -472,8 +486,8 @@ class PiType extends Term {
 /** ...and once they're `evaluate`d, they capture their context... */
 class ClosedPiType extends PiType {
     private readonly capturedMetadata: TermMetadata;
-    constructor(binder: Name, inType: Term, outType: TypeClosure, public myScopes: Scopes) {
-        super(binder, inType, outType);
+    constructor(binder: Name, inType: Term, outType: TypeClosure, public myScopes: Scopes, implicit = false) {
+        super(binder, inType, outType, implicit);
         this.capturedMetadata = captureMetadata(
             new Set([...inType.dependencies, ...outType.dependencies]),
             new Set([...inType.freeVariables, ...outType.freeVariables]),
@@ -498,7 +512,7 @@ class ClosedPiType extends PiType {
             baseScopes,
             this.outType
         );
-        return new ClosedPiType(this.binder, normalizedInput, normalizedOutput, baseScopes);
+        return new ClosedPiType(this.binder, normalizedInput, normalizedOutput, baseScopes, this.implicit);
     }
 }
 
@@ -531,7 +545,7 @@ class PiTypeExpr extends Expression {
 class Pi extends Term {
     ownDependencies: ReadonlySet<symbol>;
     ownFreeVars: ReadonlySet<symbol>;
-    constructor(public binder: Name, public inType: Term, public body: Term) {
+    constructor(public binder: Name, public inType: Term, public body: Term, public implicit = false) {
         super();
         this.ownDependencies = new Set([...this.inType.dependencies, ...this.body.dependencies]);
         this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.body.freeVariables.values().filter(x => x != this.binder.id)]);
@@ -558,7 +572,7 @@ class Pi extends Term {
             scopes,
             this.body
         );
-        return new ClosedPiType(this.binder, domain, outType, scopes);
+        return new ClosedPiType(this.binder, domain, outType, scopes, this.implicit);
     }
     /** constructs a closure, usually as a fallback for `ClosedPi.closure` */
     closure(fallbackCtx: ValueContext) {
@@ -569,7 +583,7 @@ class Pi extends Term {
         return this.evaluateIn({tc: new TypeContext(), vc, mc: new MetaContext()});
     }
     evaluateIn(scopes: Scopes) {
-        return new ClosedPi(this.binder, this.inType.evaluate(scopes.vc), this.body, scopes);
+        return new ClosedPi(this.binder, this.inType.evaluate(scopes.vc), this.body, scopes, this.implicit);
     }
     normalize(scopes: Scopes) {
         const baseCtx = scopes.vc;
@@ -578,7 +592,7 @@ class Pi extends Term {
         const neutral = new Variable(this.binder, normalizedInput);
         const bodyCtx = baseCtx.extend(this.binder.id, neutral);
         const normalizedBody = this.body.normalize({...scopes, vc: bodyCtx});
-        return new Pi(this.binder, normalizedInput, normalizedBody);
+        return new Pi(this.binder, normalizedInput, normalizedBody, this.implicit);
     }
     unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof Pi)) return false;
@@ -595,8 +609,8 @@ class Pi extends Term {
 /** a version of `Pi` that has captured the context given to it from `evaluate` */
 class ClosedPi extends Pi {
     private readonly capturedMetadata: TermMetadata;
-    constructor(binder: Name, inType: Term, body: Term, public myScopes: Scopes) {
-        super(binder, inType, body);
+    constructor(binder: Name, inType: Term, body: Term, public myScopes: Scopes, implicit = false) {
+        super(binder, inType, body, implicit);
         this.capturedMetadata = captureMetadata(
             new Set([...inType.dependencies, ...body.dependencies]),
             new Set([...inType.freeVariables, ...body.freeVariables]),
@@ -617,7 +631,7 @@ class ClosedPi extends Pi {
             capturedScopes,
             this.body
         );
-        return new ClosedPiType(this.binder, domain, outType, capturedScopes);
+        return new ClosedPiType(this.binder, domain, outType, capturedScopes, this.implicit);
     }
     closure() {
         return new Closure(this.binder, env => this.body.evaluate(env), this.myScopes.vc, this.body);
@@ -630,7 +644,7 @@ class ClosedPi extends Pi {
         const neutral = new Variable(this.binder, normalizedInput);
         const bodyScopes = neutral.addTo(baseScopes);
         const normalizedBody = this.body.normalize(bodyScopes);
-        return new ClosedPi(this.binder, normalizedInput, normalizedBody, baseScopes);
+        return new ClosedPi(this.binder, normalizedInput, normalizedBody, baseScopes, this.implicit);
     }
 }
 
@@ -779,7 +793,7 @@ class CallExpr extends Expression {
     check(scopes: Scopes) {
         let result: Term | undefined;
         const success = scopes.mc.transaction(() => {
-            const func = this.func.check(scopes);
+            const func = insertLeadingImplicitArguments(this.func.check(scopes), scopes);
             const functionType = CallExpr.provisionalPiType(func.type(scopes), scopes);
             const arg = this.arg.verify(scopes, functionType.inType);
             result = new Call(func, arg);
@@ -834,6 +848,7 @@ type ConstructorIndexBuilder = (scopes: Scopes) => Term[];
 interface FieldDefinition {
     binder: Name;
     type: ScopedTermBuilder;
+    implicit?: boolean;
 }
 /** finally, the constructor definition itself */
 interface ConstructorDefinition {
@@ -849,7 +864,8 @@ function unionTermMetadata(terms: Term[]): TermMetadata {
     };
 }
 function termsAreDefEq(left: Term[], right: Term[], scopes: Scopes) {
-    return left.length == right.length && left.every((term, i) => term.isDefEq(right[i]!, scopes));
+    // whnf them, btw...
+    return left.length == right.length && left.every((term, i) => term.whnf(scopes).isDefEq(right[i]!.whnf(scopes), scopes));
 }
 function unifyTermArrays(left: Term[], right: Term[], scopes: Scopes) {
     return left.length == right.length && left.every((term, i) => term.unify(right[i]!, scopes));
@@ -859,7 +875,8 @@ function unifyTermArrays(left: Term[], right: Term[], scopes: Scopes) {
 function buildPiTelescope(
     entries: FieldDefinition[],
     scopes: Scopes,
-    finish: (args: Term[], finalScopes: Scopes) => Term
+    finish: (args: Term[], finalScopes: Scopes) => Term,
+    implicit = false
 ) {
     const build = (index: number, args: Term[], currentScopes: Scopes): Term => {
         if(index == entries.length) return finish(args, currentScopes);
@@ -871,7 +888,7 @@ function buildPiTelescope(
         const variable = new Variable(entry.binder, domain);
         const innerScopes = variable.addTo(currentScopes);
         const body = build(index + 1, [...args, variable], innerScopes);
-        return new Pi(entry.binder, domain, body);
+        return new Pi(entry.binder, domain, body, entry.implicit ?? implicit);
     };
     return build(0, [], scopes);
 }
@@ -879,7 +896,8 @@ function buildPiTelescope(
 function buildPiTypeTelescope(
     entries: FieldDefinition[],
     scopes: Scopes,
-    finish: (args: Term[], finalScopes: Scopes) => Term
+    finish: (args: Term[], finalScopes: Scopes) => Term,
+    implicit = false
 ) {
     const build = (index: number, args: Term[], currentScopes: Scopes): Term => {
         if(index == entries.length) return finish(args, currentScopes);
@@ -901,7 +919,7 @@ function buildPiTypeTelescope(
                 vc: currentScopes.vc.extend(entry.binder.id, argument)
             };
             return build(index + 1, [...args, argument], capturedArgumentScopes);
-        }, currentScopes, body));
+        }, currentScopes, body), entry.implicit ?? implicit);
     };
     return build(0, [], scopes);
 }
@@ -1230,7 +1248,8 @@ class InductiveDefinition {
         });
     }
     familyTerm(scopes: Scopes) {
-        const entries = [...this.parameters, ...this.indices];
+        // reset the implicitness flags here (you should be able to put List Nat as a parameter type explicitly)
+        const entries = [...this.parameters, ...this.indices].map(entry => ({...entry, implicit: false}));
         return buildPiTelescope(entries, scopes, (args) => {
             const parameterValues = args.slice(0, this.parameters.length);
             const indexValues = args.slice(this.parameters.length);
@@ -2402,7 +2421,7 @@ expectThrows("constructor checks dependent field types", () => new CallExpr(
             new CallExpr(new IdExpr(headCons.name), new IdExpr(natDefinition.name)),
             new IdExpr(zeroCons.name)
         ),
-        new IdExpr(_true.name)
+        new IdExpr(trueCons.name)
     ),
     vecNilExpr
 ).check(vecScopes));
@@ -2497,7 +2516,7 @@ const checkedOptionRecExpression = new InductiveRecExpr(
         new IdExpr(zeroCons.name)
     )
 ).check(optionScopes);
-test("InductiveRecExpr infers parameters from a parameterized scrutinee", () =>
+test("InductiveRecExpr infers parameters from a parameterized target", () =>
     checkedOptionRecExpression instanceof InductiveRec &&
     checkedOptionRecExpression.parameters.length == 1 &&
     checkedOptionRecExpression.parameters[0]!.isDefEq(natType, optionScopes)
@@ -2589,3 +2608,96 @@ expectThrows("InductiveRecExpr rejects an incorrect variable", () => new Inducti
     ]),
     new IdExpr(trueCons.name)
 ).check(natInfo.scopes));
+
+// test implicit parameters
+const implicitOptionParameter = new Name("ImplicitA");
+const implicitNoneCons: ConstructorDefinition = {name: new Name("implicitNone"), fields: []};
+const implicitSomeCons: ConstructorDefinition = {
+    name: new Name("implicitSome"),
+    fields: [{
+        binder: new Name("implicitValue"),
+        type: innerScopes => scopedValue(innerScopes, implicitOptionParameter)
+    }]
+};
+const implicitOptionDefinition = new InductiveDefinition(
+    new Name("ImplicitOption"), 0,
+    [{binder: implicitOptionParameter, type: _ => new Universe(0), implicit: true}],
+    [],
+    [implicitNoneCons, implicitSomeCons]
+);
+const implicitOptionInfo = implicitOptionDefinition.install(optionScopes);
+const implicitOptionScopes = implicitOptionInfo.scopes;
+const implicitOptionNatType = new InductiveTypeValue(implicitOptionDefinition, [natType], []);
+const inferredImplicitNone = new IdExpr(implicitNoneCons.name).verify(implicitOptionScopes, implicitOptionNatType);
+const inferredImplicitSome = new CallExpr(
+    new IdExpr(implicitSomeCons.name),
+    new IdExpr(zeroCons.name)
+).check(implicitOptionScopes);
+test("identifier elaboration inserts a leading implicit parameter", () =>
+    inferredImplicitNone instanceof Call &&
+    inferredImplicitNone.whnf(implicitOptionScopes) instanceof Inductive
+);
+test("expected type solves an implicit parameter on a nullary constructor", () =>
+    inferredImplicitNone.type(implicitOptionScopes).isDefEq(implicitOptionNatType, implicitOptionScopes)
+);
+test("solved implicit parameters appear in normalized constructor types", () =>
+    inferredImplicitNone.type(implicitOptionScopes).normalize(implicitOptionScopes).isDefEq(implicitOptionNatType, implicitOptionScopes)
+);
+test("an explicit constructor field infers its implicit parameter", () =>
+    inferredImplicitSome.whnf(implicitOptionScopes) instanceof Inductive &&
+    inferredImplicitSome.type(implicitOptionScopes).isDefEq(implicitOptionNatType, implicitOptionScopes)
+);
+test("family applications keep their parameters explicit", () => {
+    const family = new CallExpr(
+        new IdExpr(implicitOptionDefinition.name),
+        new IdExpr(natDefinition.name)
+    ).check(implicitOptionScopes);
+    return family.whnf(implicitOptionScopes).isDefEq(implicitOptionNatType, implicitOptionScopes);
+});
+expectThrows("implicit constructor parameter is inferred, not consumed as an explicit argument", () =>
+    new CallExpr(new IdExpr(implicitNoneCons.name), new IdExpr(natDefinition.name)).check(implicitOptionScopes)
+);
+
+// an explicit application can expose another implicit binder.
+//               vvvvvvvvvv this part is implicit
+// (x : Nat) -> {A : Type 0} -> (value : A) -> Nat
+const mixedExplicitName = new Name("mixedExplicit");
+const mixedImplicitName = new Name("mixedImplicit");
+const mixedValueName = new Name("mixedValue");
+const mixedFunctionName = new Name("mixedFunction");
+const mixedFunction = new Pi(mixedExplicitName, natType, new Pi(mixedImplicitName, new Universe(0), new Pi(
+    mixedValueName, new Variable(mixedImplicitName, new Universe(0)), zero
+), true));
+const mixedFunctionType = mixedFunction.type(implicitOptionScopes);
+const mixedFunctionScopes: Scopes = {
+    ...implicitOptionScopes,
+    tc: implicitOptionScopes.tc.extend(mixedFunctionName.id, mixedFunctionType),
+    vc: implicitOptionScopes.vc.extend(mixedFunctionName.id, mixedFunction)
+};
+const mixedApplication = new CallExpr(
+    new CallExpr(new IdExpr(mixedFunctionName), new IdExpr(zeroCons.name)),
+    new IdExpr(zeroCons.name)
+).check(mixedFunctionScopes);
+test("Pi implicitness survives conversion to PiType", () =>
+    mixedFunctionType instanceof PiType && !mixedFunctionType.implicit &&
+    mixedFunctionType.outType.apply(zero, mixedFunctionType.outType.scopes) instanceof PiType &&
+    (mixedFunctionType.outType.apply(zero, mixedFunctionType.outType.scopes) as PiType).implicit
+);
+test("application elaboration inserts implicits exposed after explicit arguments", () =>
+    mixedApplication instanceof Call &&
+    mixedApplication.func instanceof Call &&
+    mixedApplication.func.func instanceof Call &&
+    mixedApplication.type(mixedFunctionScopes).isDefEq(natType, mixedFunctionScopes)
+);
+test("implicit function metadata survives evaluation and normalization", () => {
+    const e = mixedFunction.evaluateIn(implicitOptionScopes);
+    const et = e.type(implicitOptionScopes);
+    const n = e.normalize(implicitOptionScopes);
+    const nt = n.type(implicitOptionScopes);
+    return et instanceof PiType && !et.implicit &&
+        et.outType.apply(zero, et.outType.scopes) instanceof PiType &&
+        (et.outType.apply(zero, et.outType.scopes) as PiType).implicit &&
+        nt instanceof PiType && !nt.implicit &&
+        nt.outType.apply(zero, nt.outType.scopes) instanceof PiType &&
+        (nt.outType.apply(zero, nt.outType.scopes) as PiType).implicit;
+});
