@@ -1,4 +1,4 @@
-console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.7.1`);
+console.info(`Welcome to Overflow//Restructured\nCurrent version: 1.7.2`);
 
 /** names. every name stores a string (for me to read) and a symbol (for programs to read).
 the symbols are useful when I want to avoid accidentally causing name collisions. */
@@ -1160,6 +1160,113 @@ class InductiveDefinition {
         }
         return currentScopes;
     }
+    /** look for more copies of this type in its constructor declaration */
+    private checkRecursiveOccurrence(
+        type: Term,
+        scopes: Scopes,
+        parameterValues: Term[],
+        constructor: ConstructorDefinition,
+        field: FieldDefinition,
+        positivity: boolean,
+        isDirectPosition: boolean,
+        path: string,
+        active = new Set<Term>()
+    ): void {
+        const reduced = type.whnf(scopes);
+        if(active.has(reduced)) return;
+        active.add(reduced);
+        try {
+            if(reduced instanceof InductiveTypeValue) {
+                if(reduced.definition == this) {
+                    if(!positivity) {
+                        throw new Error(`Positivity was violated in ${this.name.name}.${constructor.name.name} (${path}, field ${field.binder.name}; recursive occurrence in a negative position)`);
+                    } else if(!isDirectPosition) {
+                        throw new Error(`Nested recursive occurrence in ${this.name.name}.${constructor.name.name} is not supported yet (${path}, field ${field.binder.name}; only direct recursive fields are currently supported)`);
+                    } else if(!termsAreDefEq(reduced.parameters, parameterValues, scopes)) {
+                        throw new Error(`Non-uniform recursive parameters in ${this.name.name}.${constructor.name.name} (field ${field.binder.name}; not supported yet)`);
+                    }
+                    return;
+                }
+                // check all parameters and indices for recursive stuff
+                const args = [...reduced.parameters, ...reduced.indices];
+                for(let i = 0; i < args.length; i++) {
+                    const argument = args[i]!;
+                    const argumentSort = argument.type(scopes).whnf(scopes);
+                    if(argumentSort instanceof Universe) {
+                        this.checkRecursiveOccurrence(
+                            argument, scopes, parameterValues, constructor, field, positivity, false,
+                            `${path} -> ${reduced.definition.name.name} argument ${i + 1}`, active
+                        );
+                    }
+                }
+                return;
+            } else if(reduced instanceof PiType) {
+                // domains reverse positivity...
+                this.checkRecursiveOccurrence(
+                    reduced.inType, scopes, parameterValues, constructor, field, !positivity, false,
+                    `${path} -> function domain`, active
+                );
+                const binder = new Name(`_positivity_${field.binder.name}`);
+                const neutral = new Variable(binder, reduced.inType);
+                const closureScopes: Scopes = {...reduced.outType.scopes, mc: scopes.mc};
+                const codomain = reduced.outType.onVariable(neutral, closureScopes);
+                const codomainScopes = neutral.addTo(closureScopes);
+                // ...while codomains keep it the same
+                this.checkRecursiveOccurrence(
+                    codomain, codomainScopes, parameterValues, constructor, field,
+                    positivity, false,
+                    `${path} -> function codomain`, active
+                );
+                return;
+            } else if(reduced instanceof Call) {
+                // inspect neutral calls
+                this.checkRecursiveOccurrence(
+                    reduced.func, scopes, parameterValues, constructor, field,
+                    positivity, false, `${path} -> function`, active
+                );
+                const argumentSort = reduced.arg.type(scopes).whnf(scopes);
+                if(argumentSort instanceof Universe) {
+                    this.checkRecursiveOccurrence(
+                        reduced.arg, scopes, parameterValues, constructor, field,
+                        positivity, false, `${path} -> type argument`, active
+                    );
+                }
+                return;
+            } else if(reduced instanceof Metavariable) {
+                throw new Error(`Cannot verify positivity of ${this.name.name}.${constructor.name.name} (field ${field.binder.name}; contains an unresolved type metavariable ${reduced.toString()})`);
+            }
+        } finally { // this is the first time I have ever used finally
+            active.delete(reduced);
+        }
+    }
+    /** ensure that all constructors are "positive".
+    positivity is weird. basically, it has to do with which kinds of types can appear in a constructor declaration
+    while keeping it valid for induction by ensuring that only "smaller" arguments can be passed in. */
+    validatePositivity(scopes: Scopes): void {
+        let parameterScopes = scopes;
+        const parameterValues: Term[] = [];
+        for(const parameter of this.parameters) {
+            const parameterType = parameter.type(parameterScopes).evaluateIn(parameterScopes);
+            if(!(parameterType.type(parameterScopes).whnf(parameterScopes) instanceof Universe)) {
+                throw new Error(`Parameter ${parameter.binder.name} of ${this.name.name} does not have Universe type`);
+            }
+            const neutral = new Variable(parameter.binder, parameterType);
+            parameterValues.push(neutral);
+            parameterScopes = neutral.addTo(parameterScopes);
+        }
+        for(const constructor of this.constructors) {
+            let fieldScopes = parameterScopes;
+            for(const field of constructor.fields) {
+                const fieldType = field.type(fieldScopes).evaluateIn(fieldScopes).whnf(fieldScopes);
+                if(!(fieldType.type(fieldScopes).whnf(fieldScopes) instanceof Universe)) {
+                    throw new Error(`Field ${field.binder.name} of ${constructor.name.name} in ${this.name.name} does not have Universe type`);
+                }
+                this.checkRecursiveOccurrence(fieldType, fieldScopes, parameterValues, constructor, field, true, true, `field ${field.binder.name}`);
+                const neutral = new Variable(field.binder, fieldType);
+                fieldScopes = neutral.addTo(fieldScopes);
+            }
+        }
+    }
     /** determine which fields in this definition are recursive */
     analyzeRecursiveFields(constructor: ConstructorDefinition, parameterValues: Term[], scopes: Scopes, fieldValues?: Term[]): RecursiveFieldInfo[] {
         if(!this.constructors.includes(constructor)) {
@@ -1310,6 +1417,7 @@ class InductiveDefinition {
         for(const constructor of this.constructors) {
             if(scopes.tc.has(constructor.name.id)) throw new Error(`Name ${constructor.name.name} is already defined`);
         }
+        this.validatePositivity(scopes); // ensure there are no evil recursive definitions
         const familyTerm = this.familyTerm(scopes);
         const familyType = familyTerm.type(scopes);
         let currentScopes: Scopes = {
@@ -2700,4 +2808,134 @@ test("implicit function metadata survives evaluation and normalization", () => {
         nt instanceof PiType && !nt.implicit &&
         nt.outType.apply(zero, nt.outType.scopes) instanceof PiType &&
         (nt.outType.apply(zero, nt.outType.scopes) as PiType).implicit;
+});
+
+// "positivity checking"
+// weird name, but
+// positivity validation: only direct, uniform recursive fields are accepted for now.
+function constantPiTypeForPositivity(
+    binder: Name,
+    domain: Term,
+    codomain: Term,
+    capturedScopes: Scopes
+): PiType {
+    return new PiType(
+        binder,
+        domain,
+        new TypeClosure(binder, domain, _ => codomain, capturedScopes, codomain)
+    );
+}
+
+test("positivity checker accepts direct recursive Nat, Vec, and Tree fields", () => {
+    try {
+        natDefinition.validatePositivity(natInfo.scopes);
+        vecDefinition.validatePositivity(vecScopes);
+        treeDefinition.validatePositivity(treeInfo.scopes);
+        return true;
+    } catch {
+        return false;
+    }
+});
+
+let negativeDefinition!: InductiveDefinition;
+negativeDefinition = new InductiveDefinition(
+    new Name("Negative"),
+    0,
+    [],
+    [],
+    [{
+        name: new Name("negative"),
+        fields: [{
+            binder: new Name("handler"),
+            type: fieldScopes => constantPiTypeForPositivity(
+                new Name("negativeInput"),
+                new InductiveTypeValue(negativeDefinition, [], []),
+                natType,
+                fieldScopes
+            )
+        }]
+    }]
+);
+test("positivity checker rejects recursive occurrences in function domains", () => {
+    try {
+        negativeDefinition.install(treeInfo.scopes);
+        return false;
+    } catch(error) {
+        return error instanceof Error && error.message.includes("negative position");
+    }
+});
+
+let nestedPositiveDefinition!: InductiveDefinition;
+nestedPositiveDefinition = new InductiveDefinition(
+    new Name("NestedPositive"),
+    0,
+    [],
+    [],
+    [{
+        name: new Name("nestedPositive"),
+        fields: [{
+            binder: new Name("nested"),
+            type: _ => new InductiveTypeValue(
+                optionDefinition,
+                [new InductiveTypeValue(nestedPositiveDefinition, [], [])],
+                []
+            )
+        }]
+    }]
+);
+test("positivity checker rejects nested positive recursion until nested IHs exist", () => {
+    try {
+        nestedPositiveDefinition.install(treeInfo.scopes);
+        return false;
+    } catch(error) {
+        return error instanceof Error && error.message.includes("Nested recursive occurrence");
+    }
+});
+
+let nonUniformDefinition!: InductiveDefinition;
+const nonUniformParameter = new Name("UniformA");
+nonUniformDefinition = new InductiveDefinition(
+    new Name("NonUniform"),
+    0,
+    [{binder: nonUniformParameter, type: _ => new Universe(0)}],
+    [],
+    [{
+        name: new Name("nonUniform"),
+        fields: [{
+            binder: new Name("recursive"),
+            type: _ => new InductiveTypeValue(nonUniformDefinition, [natType], [])
+        }]
+    }]
+);
+test("positivity checker rejects non-uniform recursive parameters", () => {
+    try {
+        nonUniformDefinition.install(treeInfo.scopes);
+        return false;
+    } catch(error) {
+        return error instanceof Error && error.message.includes("Non-uniform recursive parameters");
+    }
+});
+
+const functionFieldDefinition = new InductiveDefinition(
+    new Name("FunctionField"),
+    0,
+    [],
+    [],
+    [{
+        name: new Name("functionField"),
+        fields: [{
+            binder: new Name("handler"),
+            type: fieldScopes => constantPiTypeForPositivity(
+                new Name("input"), natType, natType, fieldScopes
+            )
+        }]
+    }]
+);
+test("positivity checker permits non-recursive function fields", () => {
+    try {
+        functionFieldDefinition.install(treeInfo.scopes);
+        return true;
+    } catch {
+        return false;
+    }
 });
