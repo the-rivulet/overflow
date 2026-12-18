@@ -240,7 +240,8 @@ export class InductiveRec extends Term {
         }
         this.checkMotive(scopes);
         this.checkCases(scopes);
-        const resultType = applyInductiveMotive(this.motive, inType.indices, this.variable);
+        const motive = this.motive.evaluateIn(scopes), variable = this.variable.evaluateIn(scopes);
+        const resultType = applyInductiveMotive(motive, inType.indices, variable).evaluateIn(scopes);
         if(!(resultType.type(scopes).whnf(scopes) instanceof Universe)) {
             throw new Error(`Eliminator result for ${this.definition.name.name} is not a type`);
         }

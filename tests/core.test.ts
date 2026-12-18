@@ -9,6 +9,7 @@ import { headCons, nilCons, vecDefinition } from "../prelude/vec.js";
 import { installList, listCons, listConsCons, listDefinition, listNil, listNilCons, listType } from "../prelude/list.js";
 import { installOption, noneCons, optionDefinition, optionType, someCons } from "../prelude/option.js";
 import { installPair, pair, pairCons, pairDefinition, pairType } from "../prelude/pair.js";
+import { eqDefinition, eqType, installEq, jName, refl, reflConstructor } from "../prelude/eq.js";
 import { describe, expect, it } from "vitest";
 
 const scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
@@ -1627,4 +1628,118 @@ test("combined lifting adds one recursive IH for a two-parameter recursive conta
         liftedCons.fields[3]!.binder.name.includes("ih_1") &&
         liftedCons.fields[4]!.binder.name.includes("ih_2") &&
         liftedCons.fields[5]!.binder.name.includes("ih");
+});
+
+function applyMany(functionTerm: Term, arguments_: Term[]) {
+    return arguments_.reduce((result, argument) => new Call(result, argument), functionTerm);
+}
+describe("propositional equality and J", () => {
+    const emptyScopes: Scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
+    const natInfo = installNat(emptyScopes);
+    const equalityInfo = installEq(natInfo.scopes);
+    const scopes = equalityInfo.scopes;
+
+    it("defines equality with the left endpoint as a parameter and the right endpoint as an index", () => {
+        expect(eqDefinition.parameters).toHaveLength(2);
+        expect(eqDefinition.indices).toHaveLength(1);
+        expect(eqDefinition.constructors).toEqual([reflConstructor]);
+    });
+
+    it("constructs reflexivity at Eq A x x", () => {
+        const proof = refl(natType, zero);
+        expect(proof.type(scopes).isDefEq(eqType(natType, zero, zero), scopes)).toBe(true);
+    });
+
+    it("installs refl with the expected constructor type", () => {
+        const reflFunction = equalityInfo.constructorTerms.get(reflConstructor.name.id)!;
+        const appliedRefl = new Call(new Call(reflFunction, natType), zero);
+        expect(appliedRefl.type(scopes).isDefEq(eqType(natType, zero, zero), scopes)).toBe(true);
+    });
+
+    it("does not make reflexivity inhabit an equality between distinct endpoints", () => {
+        const one = successor(zero), proof = refl(natType, zero);
+        expect(proof.type(scopes).isDefEq(eqType(natType, zero, one), scopes)).toBe(false);
+    });
+
+    it("installs J as an ordinary term in the supplied scope", () => {
+        const installedJ = scopes.vc.get(jName.id);
+        expect(installedJ).toBe(equalityInfo.jTerm);
+        expect(scopes.tc.get(jName.id)).toBe(equalityInfo.jType);
+        const checkedIdentifier = new IdExpr(jName).check(scopes);
+        expect(checkedIdentifier.type(scopes).isDefEq(equalityInfo.jType, scopes)).toBe(true);
+    });
+
+    it("J has a dependent function type", () => {
+        expect(equalityInfo.jType.toString()).toContain("J_A");
+        expect(equalityInfo.jTerm.type(scopes).isDefEq(equalityInfo.jType, scopes)).toBe(true);
+    });
+
+    it("J computes to its base case on reflexivity", () => {
+        const motiveYName = new Name("J_constant_motive_y");
+        const motiveY = new Variable(motiveYName, natType);
+        const motiveProofName = new Name("J_constant_motive_proof");
+        const motive = new Pi(motiveYName, natType, new Pi(
+                motiveProofName, eqType(natType, zero, motiveY), natType
+        ));
+        const proof = refl(natType, zero);
+        const application = applyMany(equalityInfo.jTerm, [natType, zero, motive, zero, zero, proof]);
+        expect(application.type(scopes).isDefEq(natType, scopes)).toBe(true);
+        expect(application.whnf(scopes).isDefEq(zero, scopes)).toBe(true);
+    });
+
+    it("supports a motive that depends on the equality proof itself", () => {
+        const motiveYName = new Name("J_proof_dependent_y");
+        const motiveY = new Variable(motiveYName, natType);
+        const motiveProofName = new Name("J_proof_dependent_proof");
+        const motiveProofType = eqType(natType, zero, motiveY);
+        const motiveProof = new Variable(motiveProofName, motiveProofType);
+        const motive = new Pi(motiveYName, natType, new Pi(
+            motiveProofName,
+            motiveProofType,
+            eqType(motiveProofType, motiveProof, motiveProof)
+        ));
+
+        const baseEqualityType = eqType(natType, zero, zero);
+        const baseProof = refl(natType, zero);
+        const baseCase = refl(baseEqualityType, baseProof);
+        const result = applyMany(
+            equalityInfo.jTerm,
+            [natType, zero, motive, baseCase, zero, baseProof]
+        );
+        const expectedType = eqType(baseEqualityType, baseProof, baseProof);
+        expect(result.type(scopes).isDefEq(expectedType, scopes)).toBe(true);
+        expect(result.whnf(scopes).isDefEq(baseCase, scopes)).toBe(true);
+    });
+
+    it("does not reduce J when its equality proof is neutral", () => {
+        const rightName = new Name("J_neutral_right");
+        const right = new Variable(rightName, natType);
+        const rightScopes = right.addTo(scopes);
+
+        const proofName = new Name("J_neutral_proof");
+        const proof = new Variable(proofName, eqType(natType, zero, right));
+        const proofScopes = proof.addTo(rightScopes);
+
+        const motiveYName = new Name("J_neutral_motive_y");
+        const motiveY = new Variable(motiveYName, natType);
+        const motiveProofName = new Name("J_neutral_motive_proof");
+        const motiveProofType = eqType(natType, zero, motiveY);
+        const motiveProof = new Variable(motiveProofName, motiveProofType);
+        const motive = new Pi(motiveYName, natType, new Pi(
+            motiveProofName,
+            motiveProofType,
+            eqType(motiveProofType, motiveProof, motiveProof)
+        ));
+        const baseEqualityType = eqType(natType, zero, zero);
+        const baseProof = refl(natType, zero);
+        const baseCase = refl(baseEqualityType, baseProof);
+        const application = applyMany(
+            equalityInfo.jTerm,
+            [natType, zero, motive, baseCase, right, proof]
+        );
+        expect(application.type(proofScopes).isDefEq(
+            eqType(eqType(natType, zero, right), proof, proof), proofScopes
+        )).toBe(true);
+        expect(application.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
+    });
 });
