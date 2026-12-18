@@ -1,12 +1,171 @@
 import { Expression } from "../kernel/expression.js";
-import { Call, Name, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
-import { applyInductiveMotive, Inductive, InductiveDefinition, InductiveTypeValue, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
+import { Call, Name, Pi, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { applyInductiveMotive, buildPiTelescope, Inductive, InductiveDefinition, InductiveTypeValue, OccurrencePlan, ParameterLiftingDerivation, RecursiveOccurrenceInfo, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
+
+function buildParameterLiftingCases(
+    lifting: ParameterLiftingDerivation,
+    sourceParameters: Term[],
+    predicates: ReadonlyMap<number, Term>,
+    predicateEvidence: ReadonlyMap<number, Term>,
+    motive: Term,
+    scopes: Scopes
+): ReadonlyMap<symbol, Term> {
+    const source = lifting.definition;
+    const lifted = lifting.liftedDefinition;
+    const parameterScopes = source.scopesForParameters(sourceParameters, scopes);
+    const cases = new Map<symbol, Term>();
+    const predicateArguments = lifting.trackedParameterIndices.map(parameterIndex => {
+        const predicate = predicates.get(parameterIndex);
+        if(predicate == undefined) throw new Error(`Missing predicate for tracked parameter ${parameterIndex} of ${source.name.name}`);
+        return predicate;
+    });
+    for(const constructor of source.constructors) {
+        const branch = buildPiTelescope(constructor.fields, parameterScopes, (fieldValues, fieldScopes) => {
+            const recursiveOccurrences = source.analyzeRecursiveOccurrences(
+                constructor, sourceParameters, scopes, fieldValues
+            ).filter((occurrence): occurrence is RecursiveOccurrenceInfo & {
+                plan: Extract<OccurrencePlan, {kind: "recursive"}> // come on, typescript, infer this for me
+            } => occurrence.plan.kind == "recursive");
+            const ihEntries = recursiveOccurrences.map(occurrence => ({
+                binder: new Name(`${occurrence.field.binder.name}_ih`),
+                type: () => applyInductiveMotive(
+                    motive,
+                    occurrence.plan.familyType.indices,
+                    fieldValues[occurrence.index]!
+                )
+            }));
+            return buildPiTelescope(ihEntries, fieldScopes, (ihValues, finalScopes) => {
+                const recursiveIHs = new Map<number, Term>();
+                recursiveOccurrences.forEach((occurrence, index) => {
+                    recursiveIHs.set(occurrence.index, ihValues[index]!);
+                });
+                const fieldPlans = lifting.constructors.get(constructor.name.id);
+                if(!fieldPlans || fieldPlans.length != constructor.fields.length) {
+                    throw new Error(`Missing parameter-lifting derivation for ${source.name.name}.${constructor.name.name}`);
+                }
+                const liftedFields = [...fieldValues];
+                for(let i = 0; i < fieldPlans.length; i++) {
+                    const fieldPlan = fieldPlans[i]!;
+                    if(fieldPlan.recursive) {
+                        const inductionHypothesis = recursiveIHs.get(i);
+                        if(!inductionHypothesis) {
+                            throw new Error(`Missing recursive induction hypothesis for ${source.name.name}.${constructor.name.name}.${constructor.fields[i]!.binder.name}`);
+                        }
+                        liftedFields.push(inductionHypothesis);
+                        continue;
+                    }
+                    for(const occurrence of fieldPlan.parameterOccurrences) {
+                        if(occurrence.plan.kind != "parameter") {
+                            throw new Error(`Unsupported occurrence in parameter-lifting constructor ${source.name.name}.${constructor.name.name}`);
+                        }
+                        const evidence = predicateEvidence.get(occurrence.parameterIndex);
+                        if(evidence == undefined) {
+                            throw new Error(`Missing predicate evidence for parameter ${occurrence.parameterIndex} of ${source.name.name}`);
+                        }
+                        liftedFields.push(new Call(evidence, fieldValues[i]!));
+                    }
+                }
+                const liftedConstructor = lifting.liftedConstructors.get(constructor.name.id);
+                if(!liftedConstructor) {
+                    throw new Error(`Missing generated constructor for ${source.name.name}.${constructor.name.name}`);
+                }
+                return lifted.buildConstructorValue(
+                    liftedConstructor,
+                    [...sourceParameters, ...predicateArguments],
+                    liftedFields,
+                    finalScopes
+                );
+            });
+        });
+        cases.set(constructor.name.id, branch);
+    }
+    return cases;
+}
+
+/** generate an occurence hypothesis from an `OccurencePlan` */
+function buildOccurrenceHypothesis(
+    targetDefinition: InductiveDefinition,
+    plan: OccurrencePlan,
+    motive: Term,
+    cases: ReadonlyMap<symbol, Term>,
+    value: Term,
+    scopes: Scopes
+) {
+    switch(plan.kind) {
+        case "recursive":
+            return new InductiveRec(targetDefinition, plan.familyType.parameters, motive, cases, value);
+        case "nested": {
+            const predicates = new Map<number, Term>();
+            const predicateEvidence = new Map<number, Term>();
+            for(const parameter of plan.parameters) {
+                const elementType = plan.familyType.parameters[parameter.parameterIndex];
+                if(elementType == undefined) {
+                    throw new Error(`Missing parameter ${parameter.parameterIndex} in ${plan.familyType.definition.name.name}`);
+                }
+                const predicateBinder = new Name(`nested_ih_value_${parameter.parameterIndex + 1}`);
+                const predicateVariable = new Variable(predicateBinder, elementType);
+                const predicateScopes = predicateVariable.addTo(scopes);
+                const predicateBody = targetDefinition.occurrenceHypothesisType(
+                    parameter.inner, motive, predicateVariable, predicateScopes
+                );
+                predicates.set(
+                    parameter.parameterIndex,
+                    new Pi(predicateBinder, elementType, predicateBody).evaluateIn(scopes)
+                );
+                const evidenceBody = buildOccurrenceHypothesis(
+                    targetDefinition, parameter.inner, motive, cases,
+                    predicateVariable, predicateScopes
+                );
+                predicateEvidence.set(
+                    parameter.parameterIndex,
+                    new Pi(predicateBinder, elementType, evidenceBody).evaluateIn(scopes)
+                );
+            }
+            const predicateArguments = plan.lifting.trackedParameterIndices.map(parameterIndex => {
+                const predicate = predicates.get(parameterIndex);
+                if(predicate == undefined) {
+                    throw new Error(`Missing predicate for tracked parameter ${parameterIndex} of ${plan.familyType.definition.name.name}`);
+                }
+                return predicate;
+            });
+            const valuesBinder = new Name(`${plan.familyType.definition.name.name}_values`);
+            const sourceFamilyType = new InductiveTypeValue(
+                plan.familyType.definition, plan.familyType.parameters, []
+            );
+            const valuesVariable = new Variable(valuesBinder, sourceFamilyType);
+            const liftedResultType = new InductiveTypeValue(
+                plan.lifting.liftedDefinition,
+                [...plan.familyType.parameters, ...predicateArguments],
+                [valuesVariable]
+            );
+            const liftedMotive = new Pi(valuesBinder, sourceFamilyType, liftedResultType).evaluateIn(scopes);
+            const liftedCases = buildParameterLiftingCases(
+                plan.lifting,
+                plan.familyType.parameters,
+                predicates,
+                predicateEvidence,
+                liftedMotive,
+                scopes
+            );
+            return new InductiveRec(
+                plan.familyType.definition,
+                plan.familyType.parameters,
+                liftedMotive,
+                liftedCases,
+                value
+            );
+        }
+        case "parameter":
+        case "lifting-self":
+            throw new Error(`A ${plan.kind} occurrence cannot be turned into an induction hypothesis`);
+    }
+}
 
 /** inductive recursion!! very fancy (but also complicated) */
 export class InductiveRec extends Term {
-    readonly dependencies: ReadonlySet<symbol>;
-    readonly freeVariables: ReadonlySet<symbol>;
-    readonly cases: ReadonlyMap<symbol, Term>;
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    cases: ReadonlyMap<symbol, Term>;
     constructor(
         public definition: InductiveDefinition,
         public parameters: Term[],
@@ -52,7 +211,7 @@ export class InductiveRec extends Term {
             currentScopes = variable.addTo(currentScopes);
         }
         const familyType = new InductiveTypeValue(this.definition, this.parameters, indexVariables);
-        const value = new Variable(new Name(`_${this.definition.name.name.toLowerCase()}`), familyType);
+        const value = new Variable(new Name(`_${this.definition.name.name}`), familyType);
         const valueScopes = value.addTo(currentScopes);
         const result = applyInductiveMotive(this.motive, indexVariables, value);
         if(!(result.type(valueScopes).whnf(valueScopes) instanceof Universe)) {
@@ -87,22 +246,26 @@ export class InductiveRec extends Term {
         }
         return resultType;
     }
+    // full evaluation can sometimes lead to an infinite loop here... try to avoid it
     override evaluate(vc: ValueContext) {
         const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
         const motive = this.motive.evaluate(vc);
-        const cases = new Map([...this.cases].map(([id, value]) => [id, value.evaluate(vc)]));
-        const variable = this.variable.evaluate(vc);
-        if(parameters.every((x, i) => x == this.parameters[i]) && motive == this.motive && [...cases].every(([id, value]) => value == this.cases.get(id)) && variable == this.variable) return this;
-        return new InductiveRec(this.definition, parameters, motive, cases, variable);
+        const variable = this.variable instanceof Variable
+            ? this.variable.evaluate(vc)
+            : this.variable;
+        if(parameters.every((x, i) => x == this.parameters[i]) &&
+            motive == this.motive && variable == this.variable) return this;
+        return new InductiveRec(this.definition, parameters, motive, this.cases, variable);
     }
     override evaluateIn(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
         const motive = this.motive.evaluateIn(scopes);
-        const cases = new Map([...this.cases].map(([id, value]) => [id, value.evaluateIn(scopes)]));
-        const variable = this.variable.evaluateIn(scopes);
-        if(parameters.every((x, i) => x == this.parameters[i]) && motive == this.motive &&
-            [...cases].every(([id, value]) => value == this.cases.get(id)) && variable == this.variable) return this;
-        return new InductiveRec(this.definition, parameters, motive, cases, variable);
+        const variable = this.variable instanceof Variable
+            ? this.variable.evaluateIn(scopes)
+            : this.variable;
+        if(parameters.every((x, i) => x == this.parameters[i]) &&
+            motive == this.motive && variable == this.variable) return this;
+        return new InductiveRec(this.definition, parameters, motive, this.cases, variable);
     }
     override whnf(scopes: Scopes) {
         const variable = this.variable.whnf(scopes);
@@ -119,18 +282,26 @@ export class InductiveRec extends Term {
         const constructor = variable.constructorDefinition;
         const branch = this.cases.get(constructor.name.id);
         if(branch == undefined) throw new Error(`No eliminator case supplied for ${constructor.name.name}`);
-        const recursiveFields = this.definition.analyzeRecursiveFields(
+        const recursiveOccurrences = this.definition.analyzeRecursiveOccurrences(
             constructor,
             variable.parameters,
             scopes,
             variable.fields
         );
-        let result: Term = branch;
-        // apply a series of `Call`s in the appropriate oder
+        let result = branch.evaluateIn(scopes);
+        // apply all constructor fields first, then the derived induction hypotheses
+        // this should hopefully put everything in the correct order
         for(const field of variable.fields) result = new Call(result, field);
-        for(const recursiveField of recursiveFields) {
-            const recursiveValue = variable.fields[recursiveField.index]!;
-            const hypothesis = new InductiveRec(this.definition, variable.parameters, this.motive, this.cases, recursiveValue);
+        for(const occurrence of recursiveOccurrences) {
+            const recursiveValue = variable.fields[occurrence.index]!;
+            const hypothesis = buildOccurrenceHypothesis(
+                this.definition,
+                occurrence.plan,
+                this.motive,
+                this.cases,
+                recursiveValue,
+                scopes
+            );
             result = new Call(result, hypothesis);
         }
         return result.whnf(scopes);

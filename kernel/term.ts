@@ -607,7 +607,15 @@ export class Call extends Term {
         const func = this.func.evaluate(vc);
         const arg = this.arg.evaluate(vc);
         if(func instanceof ClosedPi) return func.closure().apply(arg);
-        else return new Call(func, arg);
+        // return `this` if nothing has changed
+        else return func == this.func && arg == this.arg ? this : new Call(func, arg);
+    }
+    override evaluateIn(scopes: Scopes) {
+        const func = this.func.evaluateIn(scopes);
+        const arg = this.arg.evaluateIn(scopes);
+        if(func instanceof ClosedPi) return func.closure().apply(arg);
+        // return `this` if nothing has changed
+        else return func == this.func && arg == this.arg ? this : new Call(func, arg);
     }
     override whnf(scopes: Scopes): Term {
         const func = this.func.whnf(scopes);
@@ -619,7 +627,7 @@ export class Call extends Term {
             return body.whnf({...scopes, vc: env});
         }
         // otherwise the application is neutral/irreducible
-        else return new Call(func, this.arg);
+        else return func == this.func ? this : new Call(func, this.arg);
     }
     override normalize(scopes: Scopes) {
         const head = this.whnf(scopes);

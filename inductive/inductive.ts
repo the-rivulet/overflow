@@ -37,9 +37,14 @@ export function scopedValue(scopes: Scopes, name: Name) {
     return value;
 }
 
+export interface PiTelescopeEntry {
+    binder: Name;
+    type: ScopedTermBuilder;
+    implicit?: boolean;
+}
 /** constructs a stack of `Pi`s */
-function buildPiTelescope(
-    entries: FieldDefinition[],
+export function buildPiTelescope(
+    entries: PiTelescopeEntry[],
     scopes: Scopes,
     finish: (args: Term[], finalScopes: Scopes) => Term,
     implicit = false
@@ -77,7 +82,7 @@ function buildPiTypeTelescope(
         const innerScopes = variable.addTo(currentScopes);
         const body = build(index + 1, [...args, variable], innerScopes);
         return new PiType(entry.binder, domain, new TypeClosure(entry.binder, domain, nextScopes => {
-            const argument = scopedValue(nextScopes, entry.binder);
+            const argument = nextScopes.vc.get(entry.binder.id) ?? new Variable(entry.binder, domain);
             const capturedArgumentScopes: Scopes = {
                 ...currentScopes,
                 mc: nextScopes.mc,
@@ -92,8 +97,8 @@ function buildPiTypeTelescope(
 
 /** an inductive type, like `Vec A n` or `Bool` */
 export class InductiveTypeValue extends Term {
-    readonly dependencies: ReadonlySet<symbol>;
-    readonly freeVariables: ReadonlySet<symbol>;
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
     constructor(
         public definition: InductiveDefinition,
         public parameters: Term[] = [],
@@ -238,12 +243,69 @@ export class Inductive extends Term {
     }
 }
 
-/** holds information about a recursion, used internally for induction reasons */
-interface RecursiveFieldInfo {
-    readonly index: number;
-    readonly field: FieldDefinition;
-    readonly familyType: InductiveTypeValue;
+/** when an object has its type appear in its own constructor, this describes how it appears */
+export interface NestedParameterOccurrence {
+    /** the index of the parameter where this occurence was found */
+    parameterIndex: number;
+    /** the kind of recursive definition that it is */
+    inner: OccurrencePlan;
 }
+export type OccurrencePlan =
+    // "recursive": it directly refers to itself (Obj -> Obj)
+    | { kind: "recursive"; familyType: InductiveTypeValue }
+    // "parameter": it refers to one of its parameters (T -> Obj<T>)
+    | { kind: "parameter"; parameterIndex: number }
+    // "lifting-self": kind of like a "recursive" inside a "nested"
+    | { kind: "lifting-self"; familyType: InductiveTypeValue }
+    // "nested": it indirectly refers to itself (OtherThing<Obj> -> Obj)
+    | {
+        kind: "nested";
+        familyType: InductiveTypeValue;
+        /** every parameter position containing an occurrence */
+        parameters: NestedParameterOccurrence[];
+        lifting: ParameterLiftingDerivation;
+    };
+/** represents inductive analysis of a constructor */
+export interface ParameterLiftingFieldPlan {
+    /** whether this is directly recursive or not */
+    recursive: boolean;
+    /** tracked parameters, and the kind of recursion that each one is */
+    parameterOccurrences: {
+        parameterIndex: number;
+        plan: OccurrencePlan;
+    }[];
+}
+export interface ParameterLiftingDerivation {
+    definition: InductiveDefinition;
+    /** list of tracked parameter positions */
+    trackedParameterIndices: number[];
+    /** for each tracked parameter position, stores its `Name` */
+    predicateParameters: ReadonlyMap<number, Name>;
+    /** the "plan" for each field */
+    constructors: ReadonlyMap<symbol, ParameterLiftingFieldPlan[]>;
+    liftedDefinition: InductiveDefinition;
+    liftedConstructors: ReadonlyMap<symbol, ConstructorDefinition>;
+}
+export interface RecursiveOccurrenceInfo {
+    index: number;
+    field: FieldDefinition;
+    plan: OccurrencePlan;
+}
+/** the object (represented by `InductiveDefinition`) that I'm looking for while analyzing constructor recursion */
+type OccurrenceTarget =
+    | {
+        kind: "family";
+        definition: InductiveDefinition;
+        parameterValues: Term[];
+    }
+    | {
+        kind: "parameter";
+        definition: InductiveDefinition;
+        parameterIndex: number;
+        parameterValues: Term[];
+        parameterValue: Term;
+    };
+
 /** apply an eliminator motive to the indices then the eliminated value */
 export function applyInductiveMotive(motive: Term, indices: Term[], value: Term) {
     let result = motive;
@@ -254,12 +316,12 @@ export function applyInductiveMotive(motive: Term, indices: Term[], value: Term)
 /** inductive definitions are the first structure I've made that isn't an "expression". so, they don't get
 "evaluated" exactly... instead, they get "installed" into a scope. */
 interface InstalledInductiveDefinition {
-    readonly definition: InductiveDefinition;
-    readonly scopes: Scopes;
-    readonly familyTerm: Term;
-    readonly familyType: Term;
-    readonly constructorTerms: ReadonlyMap<symbol, Term>;
-    readonly constructorTypes: ReadonlyMap<symbol, Term>;
+    definition: InductiveDefinition;
+    scopes: Scopes;
+    familyTerm: Term;
+    familyType: Term;
+    constructorTerms: ReadonlyMap<symbol, Term>;
+    constructorTypes: ReadonlyMap<symbol, Term>;
 }
 export class InductiveDefinition {
     constructor(
@@ -267,7 +329,7 @@ export class InductiveDefinition {
         public universeLevel: number, // eventually this will be paramaterized maybe?
         public parameters: FieldDefinition[],
         public indices: FieldDefinition[],
-        public constructors: readonly ConstructorDefinition[]
+        public constructors: ConstructorDefinition[]
     ) {
         const constructorIds = new Set<symbol>();
         for(const constructor of constructors) {
@@ -326,88 +388,362 @@ export class InductiveDefinition {
         }
         return currentScopes;
     }
-    /** look for more copies of this type in its constructor declaration */
-    private checkRecursiveOccurrence(
+    /** search one type to find occurences of another, used for induction checking.
+    if it finds one, it creates an `OccurencePlan` specifying where it found the occurence */
+    private deriveOccurrence(
         type: Term,
         scopes: Scopes,
-        parameterValues: Term[],
+        target: OccurrenceTarget,
         constructor: ConstructorDefinition,
         field: FieldDefinition,
-        positivity: boolean,
-        isDirectPosition: boolean,
-        path: string,
+        positivity: boolean, // if it is not "positive", then recursion in some places is unsound
+        path: string, // literally just to help with error messages
         active = new Set<Term>()
-    ): void {
+    ): OccurrencePlan | undefined {
         const reduced = type.whnf(scopes);
-        if(active.has(reduced)) return;
+        if(active.has(reduced)) return undefined;
         active.add(reduced);
         try {
+            if(target.kind == "parameter" && reduced.isDefEq(target.parameterValue, scopes)) {
+                if(!positivity) {
+                    throw new Error(`Parameter ${target.definition.parameters[target.parameterIndex]!.binder.name} occurs negatively in ${target.definition.name.name}.${constructor.name.name} (field ${field.binder.name}, ${path})`);
+                }
+                return {kind: "parameter", parameterIndex: target.parameterIndex};
+            }
             if(reduced instanceof InductiveTypeValue) {
-                if(reduced.definition == this) {
+                if(reduced.definition == target.definition) {
                     if(!positivity) {
-                        throw new Error(`Positivity was violated in ${this.name.name}.${constructor.name.name} (${path}, field ${field.binder.name}; recursive occurrence in a negative position)`);
-                    } else if(!isDirectPosition) {
-                        throw new Error(`Nested recursive occurrence in ${this.name.name}.${constructor.name.name} is not supported yet (${path}, field ${field.binder.name}; only direct recursive fields are currently supported)`);
-                    } else if(!termsAreDefEq(reduced.parameters, parameterValues, scopes)) {
-                        throw new Error(`Non-uniform recursive parameters in ${this.name.name}.${constructor.name.name} (field ${field.binder.name}; not supported yet)`);
+                        throw new Error(`Positivity was violated in ${target.definition.name.name}.${constructor.name.name} (${path}, field ${field.binder.name}; recursive occurrence in a negative position)`);
                     }
-                    return;
+                    else if(!termsAreDefEq(reduced.parameters, target.parameterValues, scopes)) {
+                        throw new Error(`Non-uniform recursive parameters in ${target.definition.name.name}.${constructor.name.name} (field ${field.binder.name}; not supported yet)`);
+                    }
+                    else if(target.kind == "family") {
+                        return {kind: "recursive", familyType: reduced};
+                    }
+                    else if(reduced.indices.length || target.definition.indices.length) {
+                        throw new Error(`Indexed parameter lifting for ${target.definition.name.name} is not supported yet (field ${field.binder.name})`);
+                    }
+                    else return {kind: "lifting-self", familyType: reduced};
                 }
-                // check all parameters and indices for recursive stuff
-                const args = [...reduced.parameters, ...reduced.indices];
-                for(let i = 0; i < args.length; i++) {
-                    const argument = args[i]!;
+                const nestedParameters: {index: number; inner: OccurrencePlan}[] = [];
+                for(let i = 0; i < reduced.parameters.length; i++) {
+                    const argument = reduced.parameters[i]!;
+                    if(!(argument.type(scopes).whnf(scopes) instanceof Universe)) continue;
+                    const inner = this.deriveOccurrence(
+                        argument, scopes, target, constructor, field, positivity,
+                        `${path} -> ${reduced.definition.name.name} parameter ${i + 1}`, active
+                    );
+                    if(inner) nestedParameters.push({index: i, inner});
+                }
+                for(let i = 0; i < reduced.indices.length; i++) {
+                    const argument = reduced.indices[i]!;
                     const argumentSort = argument.type(scopes).whnf(scopes);
-                    if(argumentSort instanceof Universe) {
-                        this.checkRecursiveOccurrence(
-                            argument, scopes, parameterValues, constructor, field, positivity, false,
-                            `${path} -> ${reduced.definition.name.name} argument ${i + 1}`, active
-                        );
+                    if(!(argumentSort instanceof Universe)) continue;
+                    const inner = this.deriveOccurrence(
+                        argument, scopes, target, constructor, field, positivity,
+                        `${path} -> ${reduced.definition.name.name} index ${i + 1}`, active
+                    );
+                    if(inner) {
+                        throw new Error(`A recursive occurrence in an index of ${reduced.definition.name.name} is not supported yet (${path}, field ${field.binder.name})`);
                     }
                 }
-                return;
-            } else if(reduced instanceof PiType) {
-                // domains reverse positivity...
-                this.checkRecursiveOccurrence(
-                    reduced.inType, scopes, parameterValues, constructor, field, !positivity, false,
+                if(nestedParameters.length > 0) {
+                    nestedParameters.sort((left, right) => left.index - right.index);
+                    const parameters = nestedParameters.map(({index, inner}) => ({parameterIndex: index, inner}));
+                    const lifting = reduced.definition.deriveParameterLifting(parameters.map(parameter => parameter.parameterIndex), scopes);
+                    return {
+                        kind: "nested",
+                        familyType: reduced,
+                        parameters,
+                        lifting
+                    };
+                }
+                return undefined;
+            }
+            if(reduced instanceof PiType) {
+                const domainOccurrence = this.deriveOccurrence(
+                    reduced.inType, scopes, target, constructor, field, !positivity,
                     `${path} -> function domain`, active
                 );
+                if(domainOccurrence) {
+                    throw new Error(`Recursive occurrence in a function domain is negative in ${target.definition.name.name}.${constructor.name.name} (field ${field.binder.name})`);
+                }
                 const binder = new Name(`_positivity_${field.binder.name}`);
                 const neutral = new Variable(binder, reduced.inType);
                 const closureScopes: Scopes = {...reduced.outType.scopes, mc: scopes.mc};
                 const codomain = reduced.outType.onVariable(neutral, closureScopes);
                 const codomainScopes = neutral.addTo(closureScopes);
-                // ...while codomains keep it the same
-                this.checkRecursiveOccurrence(
-                    codomain, codomainScopes, parameterValues, constructor, field,
-                    positivity, false,
+                const codomainOccurrence = this.deriveOccurrence(
+                    codomain, codomainScopes, target, constructor, field, positivity,
                     `${path} -> function codomain`, active
                 );
-                return;
-            } else if(reduced instanceof Call) {
-                // inspect neutral calls
-                this.checkRecursiveOccurrence(
-                    reduced.func, scopes, parameterValues, constructor, field,
-                    positivity, false, `${path} -> function`, active
+                if(codomainOccurrence) {
+                    throw new Error(`Recursive occurrences in function codomains are not supported yet in ${target.definition.name.name}.${constructor.name.name} (field ${field.binder.name})`);
+                }
+                return undefined;
+            }
+            if(reduced instanceof Call) {
+                const functionOccurrence = this.deriveOccurrence(
+                    reduced.func, scopes, target, constructor, field, positivity,
+                    `${path} -> type-level function`, active
                 );
                 const argumentSort = reduced.arg.type(scopes).whnf(scopes);
-                if(argumentSort instanceof Universe) {
-                    this.checkRecursiveOccurrence(
-                        reduced.arg, scopes, parameterValues, constructor, field,
-                        positivity, false, `${path} -> type argument`, active
-                    );
+                const argumentOccurrence = argumentSort instanceof Universe
+                    ? this.deriveOccurrence(
+                        reduced.arg, scopes, target, constructor, field, positivity,
+                        `${path} -> type-level argument`, active
+                    )
+                    : undefined;
+                if(functionOccurrence || argumentOccurrence) {
+                    throw new Error(`Cannot derive induction hypotheses through an opaque type application in ${target.definition.name.name}.${constructor.name.name} (field ${field.binder.name})`);
                 }
-                return;
-            } else if(reduced instanceof Metavariable) {
-                throw new Error(`Cannot verify positivity of ${this.name.name}.${constructor.name.name} (field ${field.binder.name}; contains an unresolved type metavariable ${reduced.toString()})`);
+                return undefined;
             }
-        } finally { // this is the first time I have ever used finally
+            if(reduced instanceof Metavariable) {
+                throw new Error(`Cannot verify positivity of ${target.definition.name.name}.${constructor.name.name} (field ${field.binder.name}; contains an unresolved type metavariable ${reduced.toString()})`);
+            }
+            return undefined;
+        } finally {
             active.delete(reduced);
         }
     }
-    /** ensure that all constructors are "positive".
-    positivity is weird. basically, it has to do with which kinds of types can appear in a constructor declaration
-    while keeping it valid for induction by ensuring that only "smaller" arguments can be passed in. */
+    /** for memoization */
+    private parameterLiftingCache = new Map<string, ParameterLiftingDerivation>();
+    /** creates a "lifting family" (a new class that stores how to do induction on this class) */
+    deriveParameterLifting(parameterIndices: number[], scopes: Scopes): ParameterLiftingDerivation {
+        const trackedParameters = [...new Set(parameterIndices)].sort((left, right) => left - right);
+        if(trackedParameters.length == 0) {
+            throw new Error(`Cannot derive an empty parameter lifting for ${this.name.name}`);
+        }
+        for(const parameterIndex of trackedParameters) {
+            if(parameterIndex < 0 || parameterIndex >= this.parameters.length) {
+                throw new Error(`${this.name.name} has no parameter at index ${parameterIndex}`);
+            }
+        }
+        const cacheKey = trackedParameters.join(",");
+        let byParameterSet = this.parameterLiftingCache;
+        const cached = byParameterSet?.get(cacheKey);
+        if(cached) return cached;
+        if(this.indices.length) throw new Error(`Cannot derive parameter lifting for indexed family ${this.name.name} yet`);
+        let parameterScopes = scopes;
+        const parameterValues: Term[] = [];
+        for(const parameter of this.parameters) {
+            const parameterType = parameter.type(parameterScopes).evaluateIn(parameterScopes);
+            if(!(parameterType.type(parameterScopes).whnf(parameterScopes) instanceof Universe)) {
+                throw new Error(`Parameter ${parameter.binder.name} of ${this.name.name} is not a type`);
+            }
+            const neutral = new Variable(parameter.binder, parameterType);
+            parameterValues.push(neutral);
+            parameterScopes = neutral.addTo(parameterScopes);
+        }
+        // iterate over this class's constructors and run `deriveOccurence` on each one
+        const constructorPlans = new Map<symbol, ParameterLiftingFieldPlan[]>();
+        for(const constructor of this.constructors) {
+            let fieldScopes = parameterScopes;
+            const plans: ParameterLiftingFieldPlan[] = [];
+            for(const field of constructor.fields) {
+                const fieldType = field.type(fieldScopes).evaluateIn(fieldScopes).whnf(fieldScopes);
+                if(!(fieldType.type(fieldScopes).whnf(fieldScopes) instanceof Universe)) {
+                    throw new Error(`Field ${field.binder.name} of ${constructor.name.name} in ${this.name.name} is not a type`);
+                }
+                const sourcePlan = this.deriveOccurrence(
+                    fieldType, fieldScopes,
+                    {kind: "family", definition: this, parameterValues},
+                    constructor, field, true, `field ${field.binder.name}`
+                );
+                if(sourcePlan && sourcePlan.kind != "recursive") {
+                    throw new Error(`Parameter lifting for ${this.name.name} requires direct recursion in its constructors, not ${sourcePlan.kind} (constructor ${constructor.name.name}, field ${field.binder.name})`);
+                }
+                // go through all tracked parameters and check them
+                const parameterOccurrences: {parameterIndex: number; plan: OccurrencePlan}[] = [];
+                for(const parameterIndex of trackedParameters) {
+                    const parameterPlan = this.deriveOccurrence(
+                        fieldType, fieldScopes,
+                        {
+                            kind: "parameter",
+                            definition: this,
+                            parameterIndex,
+                            parameterValues,
+                            parameterValue: parameterValues[parameterIndex]!
+                        },
+                        constructor, field, true, `field ${field.binder.name}`
+                    );
+                    if(parameterPlan == undefined) continue; // there wasn't anything to recurse on
+                    if(sourcePlan) {
+                        if(parameterPlan.kind != "lifting-self") {
+                            throw new Error(`Recursive field ${field.binder.name} of ${constructor.name.name} did not preserve tracked parameter ${parameterIndex}`);
+                        }
+                        continue;
+                    }
+                    if(parameterPlan.kind != "parameter") {
+                        throw new Error(`Parameter lifting for ${this.name.name} doesn't support nested constructor-field occurrences yet (constructor ${constructor.name.name}, field ${field.binder.name})`);
+                    }
+                    parameterOccurrences.push({parameterIndex, plan: parameterPlan});
+                }
+
+                plans.push({recursive: sourcePlan != undefined, parameterOccurrences});
+                const neutral = new Variable(field.binder, fieldType);
+                fieldScopes = neutral.addTo(fieldScopes);
+            }
+            constructorPlans.set(constructor.name.id, plans);
+        }
+        const predicateParameters = new Map<number, Name>();
+        const predicateFields: FieldDefinition[] = [];
+        for(const parameterIndex of trackedParameters) {
+            const predicateParameter = new Name(`P${parameterIndex + 1}`);
+            predicateParameters.set(parameterIndex, predicateParameter);
+            predicateFields.push({
+                binder: predicateParameter,
+                type: predicateScopes => {
+                    const trackedType = scopedValue(
+                        predicateScopes, this.parameters[parameterIndex]!.binder
+                    );
+                    const argumentBinder = new Name(`${this.parameters[parameterIndex]!.binder.name}_value`);
+                    return buildPiTypeTelescope(
+                        [{binder: argumentBinder, type: () => trackedType}],
+                        predicateScopes,
+                        () => new Universe(this.universeLevel)
+                    );
+                }
+            });
+        }
+        // combine!
+        const liftedDefinitionName = new Name(
+            `All${this.name.name}_${trackedParameters.map(index => index + 1).join("_")}`
+        );
+        const liftedIndexBinder = new Name(`${this.name.name}_values`);
+        let liftedDefinition!: InductiveDefinition;
+        const liftedConstructors = new Map<symbol, ConstructorDefinition>();
+        const newConstructors: ConstructorDefinition[] = [];
+        for(const constructor of this.constructors) {
+            const fieldPlans = constructorPlans.get(constructor.name.id)!;
+            const fields: FieldDefinition[] = constructor.fields.map(field => ({...field}));
+            for(let i = 0; i < constructor.fields.length; i++) {
+                const fieldPlan = fieldPlans[i]!, sourceField = constructor.fields[i]!;
+                if(fieldPlan.recursive) {
+                    const ihBinder = new Name(`${sourceField.binder.name}_ih`);
+                    fields.push({
+                        binder: ihBinder,
+                        type: fieldScopes => {
+                            const originalParameters = this.parameters.map(parameter =>
+                                scopedValue(fieldScopes, parameter.binder)
+                            );
+                            const predicates = trackedParameters.map(parameterIndex =>
+                                scopedValue(fieldScopes, predicateParameters.get(parameterIndex)!)
+                            );
+                            const fieldValue = scopedValue(fieldScopes, sourceField.binder);
+                            return new InductiveTypeValue(
+                                liftedDefinition,
+                                [...originalParameters, ...predicates],
+                                [fieldValue]
+                            );
+                        }
+                    });
+                    continue;
+                }
+                for(const occurrence of fieldPlan.parameterOccurrences) {
+                    const ihBinder = new Name(`${sourceField.binder.name}_ih_${occurrence.parameterIndex + 1}`);
+                    fields.push({
+                        binder: ihBinder,
+                        type: fieldScopes => {
+                            const predicate = scopedValue(
+                                fieldScopes, predicateParameters.get(occurrence.parameterIndex)!
+                            );
+                            const fieldValue = scopedValue(fieldScopes, sourceField.binder);
+                            return new Call(predicate, fieldValue);
+                        }
+                    });
+                }
+            }
+            // assemble a "lifted constructor", which is basically a new class that represents
+            // how to recurse on this class
+            const liftedConstructor: ConstructorDefinition = {
+                name: new Name(`all_${constructor.name.name}`),
+                fields,
+                resultIndices: fieldScopes => {
+                    const originalParameters = this.parameters.map(parameter => scopedValue(fieldScopes, parameter.binder));
+                    const originalFields = constructor.fields.map(field => scopedValue(fieldScopes, field.binder));
+                    const sourceValue = this.buildConstructorValue(
+                        constructor, originalParameters, originalFields, fieldScopes
+                    );
+                    return [sourceValue];
+                }
+            };
+            liftedConstructors.set(constructor.name.id, liftedConstructor);
+            newConstructors.push(liftedConstructor);
+        }
+        const liftedIndex: FieldDefinition = {
+            binder: liftedIndexBinder,
+            type: indexScopes => {
+                const originalParameters = this.parameters.map(parameter => scopedValue(indexScopes, parameter.binder));
+                return new InductiveTypeValue(this, originalParameters, []);
+            }
+        };
+        liftedDefinition = new InductiveDefinition(
+            liftedDefinitionName,
+            this.universeLevel,
+            [...this.parameters.map(parameter => ({...parameter})), ...predicateFields],
+            [liftedIndex],
+            newConstructors
+        );
+        const result: ParameterLiftingDerivation = {
+            definition: this,
+            trackedParameterIndices: trackedParameters,
+            predicateParameters,
+            constructors: constructorPlans,
+            liftedDefinition,
+            liftedConstructors
+        };
+        if(!byParameterSet) {
+            byParameterSet = new Map();
+            this.parameterLiftingCache = byParameterSet;
+        }
+        byParameterSet.set(cacheKey, result);
+        return result;
+    }
+    /** turn an `OccurencePlan` into an inductive hypothesis */
+    occurrenceHypothesisType(plan: OccurrencePlan, motive: Term, value: Term, scopes: Scopes): Term {
+        switch(plan.kind) {
+            case "recursive":
+                return applyInductiveMotive(motive, plan.familyType.indices, value);
+            case "nested": {
+                const predicates = new Map<number, Term>();
+                for(const parameter of plan.parameters) {
+                    const elementType = plan.familyType.parameters[parameter.parameterIndex];
+                    if(elementType == undefined) {
+                        throw new Error(`Missing parameter ${parameter.parameterIndex} in ${plan.familyType.definition.name.name}`);
+                    }
+                    const predicateBinder = new Name(`nested_ih_value_${parameter.parameterIndex + 1}`);
+                    const predicateVariable = new Variable(predicateBinder, elementType);
+                    const predicateScopes = predicateVariable.addTo(scopes);
+                    const predicateBody = this.occurrenceHypothesisType(
+                        parameter.inner, motive, predicateVariable, predicateScopes
+                    );
+                    predicates.set(
+                        parameter.parameterIndex,
+                        new Pi(predicateBinder, elementType, predicateBody).evaluateIn(scopes)
+                    );
+                }
+                const predicateArguments = plan.lifting.trackedParameterIndices.map(parameterIndex => {
+                    const predicate = predicates.get(parameterIndex);
+                    if(predicate == undefined) {
+                        throw new Error(`Missing predicate for tracked parameter ${parameterIndex} of ${plan.familyType.definition.name.name}`);
+                    }
+                    return predicate;
+                });
+                return new InductiveTypeValue(
+                    plan.lifting.liftedDefinition,
+                    [...plan.familyType.parameters, ...predicateArguments],
+                    [value]
+                );
+            }
+            case "parameter":
+            case "lifting-self":
+                throw new Error(`A ${plan.kind} occurrence is only valid while generating a parameter-lifting family`);
+        }
+    }
+    /** ensure that all constructors are positive and have derivable induction hypotheses */
     validatePositivity(scopes: Scopes): void {
         let parameterScopes = scopes;
         const parameterValues: Term[] = [];
@@ -427,23 +763,30 @@ export class InductiveDefinition {
                 if(!(fieldType.type(fieldScopes).whnf(fieldScopes) instanceof Universe)) {
                     throw new Error(`Field ${field.binder.name} of ${constructor.name.name} in ${this.name.name} does not have Universe type`);
                 }
-                this.checkRecursiveOccurrence(fieldType, fieldScopes, parameterValues, constructor, field, true, true, `field ${field.binder.name}`);
+                this.deriveOccurrence(
+                    fieldType, fieldScopes, {kind: "family", definition: this, parameterValues},
+                    constructor, field, true, `field ${field.binder.name}`
+                );
                 const neutral = new Variable(field.binder, fieldType);
                 fieldScopes = neutral.addTo(fieldScopes);
             }
         }
     }
-    /** determine which fields in this definition are recursive */
-    analyzeRecursiveFields(constructor: ConstructorDefinition, parameterValues: Term[], scopes: Scopes, fieldValues?: Term[]): RecursiveFieldInfo[] {
+    /** analyze every recursive occurrence in a constructor (direct or nested) */
+    analyzeRecursiveOccurrences(
+        constructor: ConstructorDefinition,
+        parameterValues: Term[],
+        scopes: Scopes,
+        fieldValues?: Term[]
+    ): RecursiveOccurrenceInfo[] {
         if(!this.constructors.includes(constructor)) {
             throw new Error(`Constructor ${constructor.name.name} does not belong to ${this.name.name}`);
         }
         if(fieldValues != undefined && fieldValues.length != constructor.fields.length) {
             throw new Error(`Constructor ${constructor.name.name} expects ${constructor.fields.length} fields, got ${fieldValues.length}`);
         }
-        // add them to the scope one at a time...
         let currentScopes = this.scopesForParameters(parameterValues, scopes);
-        const recursiveFields: RecursiveFieldInfo[] = [];
+        const occurences: RecursiveOccurrenceInfo[] = [];
         for(let i = 0; i < constructor.fields.length; i++) {
             const field = constructor.fields[i]!;
             const fieldType = field.type(currentScopes).evaluateIn(currentScopes).whnf(currentScopes);
@@ -451,27 +794,23 @@ export class InductiveDefinition {
             if(fieldValues != undefined) {
                 const actualFieldType = fieldValue.type(currentScopes).whnf(currentScopes);
                 if(!actualFieldType.isDefEq(fieldType, currentScopes)) {
-                    throw new Error(
-                        `Field ${field.binder.name} of ${constructor.name.name} has type ${actualFieldType.toString()}, expected ${fieldType.toString()}`
-                    );
+                    throw new Error(`Field ${field.binder.name} of ${constructor.name.name} has type ${actualFieldType.toString()}, expected ${fieldType.toString()}`);
                 }
             }
-            // recursive!
-            if(fieldType instanceof InductiveTypeValue && fieldType.definition == this) {
-                if(!termsAreDefEq(fieldType.parameters, parameterValues, currentScopes)) {
-                    throw new Error(`Non-uniform recursion is not supported (yet?)`);
-                }
-                recursiveFields.push({index: i, field, familyType: fieldType});
-            }
+            const plan = this.deriveOccurrence(
+                fieldType, currentScopes, {kind: "family", definition: this, parameterValues},
+                constructor, field, true, `field ${field.binder.name}`
+            );
+            if(plan) occurences.push({index: i, field, plan});
             currentScopes = {
                 ...currentScopes,
                 tc: currentScopes.tc.extend(field.binder.id, fieldType),
                 vc: currentScopes.vc.extend(field.binder.id, fieldValue)
             };
         }
-        return recursiveFields;
+        return occurences;
     }
-    /** construct an object directly*/
+    /** construct an object directly */
     buildConstructorValue(constructor: ConstructorDefinition, parameterValues: Term[], fieldValues: Term[], fieldScopes: Scopes) {
         if(!this.constructors.includes(constructor)) {
             throw new Error(`Constructor ${constructor.name.name} does not belong to ${this.name.name}`);
@@ -490,18 +829,23 @@ export class InductiveDefinition {
         }
         const parameterScopes = this.scopesForParameters(parameterValues, scopes);
         return buildPiTypeTelescope(constructor.fields, parameterScopes, (fieldValues, fieldScopes) => {
-            const recursiveFields = this.analyzeRecursiveFields(constructor, parameterValues, scopes, fieldValues);
+            const recursiveOccurrences = this.analyzeRecursiveOccurrences(
+                constructor, parameterValues, scopes, fieldValues
+            );
             const constructorValue = this.buildConstructorValue(constructor, parameterValues, fieldValues, fieldScopes);
             const buildHypotheses = (index: number, currentScopes: Scopes): Term => {
-                if(index == recursiveFields.length) {
+                if(index == recursiveOccurrences.length) {
                     return applyInductiveMotive(motive, constructorValue.resultIndices, constructorValue);
                 }
-                const recursiveField = recursiveFields[index]!, recursiveValue = fieldValues[recursiveField.index]!;
-                const ihType = applyInductiveMotive(motive, recursiveField.familyType.indices, recursiveValue);
+                const occurrence = recursiveOccurrences[index]!;
+                const recursiveValue = fieldValues[occurrence.index]!;
+                const ihType = this.occurrenceHypothesisType(
+                    occurrence.plan, motive, recursiveValue, currentScopes
+                );
                 if(!(ihType.type(currentScopes).whnf(currentScopes) instanceof Universe)) {
-                    throw new Error(`Induction hypothesis for ${recursiveField.field.binder.name} is not a type`);
+                    throw new Error(`Induction hypothesis for ${occurrence.field.binder.name} is not a type`);
                 }
-                const ihName = new Name(`${recursiveField.field.binder.name}_ih`);
+                const ihName = new Name(`${occurrence.field.binder.name}_ih`);
                 const ihVar = new Variable(ihName, ihType);
                 const innerScopes = ihVar.addTo(currentScopes);
                 const body = buildHypotheses(index + 1, innerScopes);
