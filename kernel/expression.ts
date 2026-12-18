@@ -1,0 +1,208 @@
+import { Call, ClosedPiType, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term";
+
+/** expressions, one of the fundamental parts of the language. this is the part that is directly written. */
+export abstract class Expression {
+    abstract toString(): string;
+    /** an expression can be `check`ed, which determines its type and turns it into a `Term`, or throws an error
+    if its type cannot be generated (due to a type error). */
+    abstract check(scopes: Scopes): Term;
+    /** similar to `check`, but we have a known expected type. */
+    verify(scopes: Scopes, expectedType: Term): Term {
+        const checked = this.check(scopes);
+        const actualType = checked.type(scopes);
+        if(!actualType.tryUnify(expectedType, scopes)) {
+            throw new Error(`Expected an expression of type ${expectedType.toString()}, but it was ${actualType.toString()}`);
+        } else return checked;
+    }
+}
+
+/** the expression form of `Universe` */
+export class UniverseExpr extends Expression {
+    constructor(public level = 0) { super(); }
+    toString() { return "Type " + this.level; }
+    check() { return new Universe(this.level); }
+}
+
+/** an expression for referencing a variable. */
+export class IdExpr extends Expression {
+    constructor(public variable: Name) { super(); }
+    toString() { return this.variable.name; }
+    check(scopes: Scopes) {
+        const t = scopes.tc.get(this.variable.id);
+        if(t == undefined) throw new Error(`Dereferencing ${this.variable.name} failed`);
+        return insertLeadingImplicitArguments(new Variable(this.variable, t), scopes);
+    }
+}
+/** this helper "un-implicits" a function, inserting metavariables for its implicit arguments until there are none left */
+export function insertLeadingImplicitArguments(term: Term, scopes: Scopes) {
+    let result = term;
+    while(true) {
+        const functionType = result.type(scopes).whnf(scopes);
+        if(!(functionType instanceof PiType) || !functionType.implicit) return result;
+        const implicitType = functionType.inType.evaluateIn(scopes);
+        const implicitArgument = Metavariable.fresh(implicitType, scopes);
+        result = new Call(result, implicitArgument);
+    }
+}
+
+/** the expression for constructing a `PiType` */
+export class PiTypeExpr extends Expression {
+    constructor(public binder: Name, public inType: Expression, public outType: Expression) { super(); }
+    toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
+    check(scopes: Scopes) {
+        const inType = this.inType.check(scopes).evaluateIn(scopes);
+        const inputSort = inType.type(scopes).whnf(scopes);
+        if(!(inputSort instanceof Universe)) {
+            throw new Error(`Expected input to be a type, but it was ${inType.toString()}`);
+        }
+        const fresh = new Variable(this.binder, inType), scopes2 = fresh.addTo(scopes);
+        const outType = this.outType.check(scopes2);
+        const evaluatedOutType = outType.evaluateIn(scopes2);
+        const outSort = evaluatedOutType.type(scopes2).whnf(scopes2);
+        if(!(outSort instanceof Universe)) {
+            throw new Error(`Expected output to be a type, but it was ${evaluatedOutType.toString()}`);
+        }
+        return new PiType(
+            this.binder,
+            inType,
+            new TypeClosure(this.binder, inType, innerScopes => outType.evaluateIn(innerScopes), scopes, outType)
+        );
+    }
+}
+
+/** an `Expression` that constructs a dependent function */
+export class PiExpr extends Expression {
+    public binder: Name;
+    public inType: Expression | undefined;
+    public body: Expression;
+    // overloads to handle either passing an expected type or not
+    constructor(binder: Name, body: Expression);
+    constructor(binder: Name, inType: Expression, body: Expression);
+    // handle both overloads at once
+    constructor(binder: Name, inTypeOrBody: Expression, body?: Expression) {
+        super();
+        this.binder = binder;
+        // assign properties based on which overload was used
+        if(body == undefined) {
+            this.inType = undefined;
+            this.body = inTypeOrBody;
+        } else {
+            this.inType = inTypeOrBody;
+            this.body = body;
+        }
+    }
+    toString() {
+        const input = this.inType ? `${this.binder.name} : ${this.inType.toString()}` : this.binder.name;
+        return `(${input}) => { ${this.body.toString()} }`;
+    }
+    check(scopes: Scopes) {
+        // when no annotation is supplied, create an unknown small type
+        // (TODO: revisit this once I have universe-level metavariables working)
+        const inType = this.inType ? this.inType.check(scopes) : Metavariable.fresh(new Universe(0), scopes);
+        const ev = inType.evaluateIn(scopes);
+        const inputSort = ev.type(scopes).whnf(scopes);
+        if(!(inputSort instanceof Universe)) {
+            throw new Error(`Expected input type to be a type, but it was ${ev.toString()}`);
+        }
+        const neutral = new Variable(this.binder, inType);
+        const scopes2: Scopes = {
+            ...scopes,
+            tc: scopes.tc.extend(this.binder.id, inType),
+            vc: scopes.vc.extend(this.binder.id, neutral)
+        };
+        const body = this.body.check(scopes2);
+        return new Pi(this.binder, inType, body);
+    }
+    verify(scopes: Scopes, expectedType: Term) {
+        const expected = expectedType.whnf(scopes);
+        if(!(expected instanceof PiType)) {
+            return super.verify(scopes, expectedType);
+        }
+        // if the expected type is a `PiType`, compare it with the actual type to see if I can find
+        // any information about the parameter type
+        let checked: Term | undefined;
+        let failure: string | undefined;
+        const success = scopes.mc.transaction(() => {
+            const domain = expected.inType.evaluateIn(scopes);
+            if(this.inType != undefined) {
+                const annotatedDomain = this.inType.check(scopes).evaluateIn(scopes);
+                const domainSort = annotatedDomain.type(scopes).whnf(scopes);
+                if(!(domainSort instanceof Universe)) {
+                    failure = `Expected input type to be a type, but it was ${annotatedDomain.toString()}`;
+                    return false;
+                }
+                if(!annotatedDomain.unify(domain, scopes)) {
+                    failure = `Function parameter has type ${annotatedDomain.toString()}, but the expected type requires ${domain.toString()}`;
+                    return false;
+                }
+            }
+            const neutral = new Variable(this.binder, domain);
+            const expectedBodyType = expected.outType.apply(neutral);
+            const bodyScopes: Scopes = {
+                ...scopes,
+                tc: scopes.tc.extend(this.binder.id, domain),
+                vc: scopes.vc.extend(this.binder.id, neutral)
+            };
+            const body = this.body.verify(bodyScopes, expectedBodyType);
+            checked = new Pi(this.binder, domain, body);
+            return true;
+        });
+        if(!success || checked == undefined) {
+            throw new Error(failure ?? `Checking ${this.toString()} against ${expectedType.toString()} failed`);
+        }
+        return checked;
+    }
+}
+
+export class CallExpr extends Expression {
+    constructor(public func: Expression, public arg: Expression) { super(); }
+    toString() { return `(${this.func.toString()}) (${this.arg.toString()})`; }
+    check(scopes: Scopes) {
+        let result: Term | undefined;
+        const success = scopes.mc.transaction(() => {
+            const func = insertLeadingImplicitArguments(this.func.check(scopes), scopes);
+            const functionType = CallExpr.provisionalPiType(func.type(scopes), scopes);
+            const arg = this.arg.verify(scopes, functionType.inType);
+            result = new Call(func, arg);
+            return true;
+        });
+        if(!success || result == undefined) throw new Error("Failed to check function application.");
+        return result;
+    }
+    static provisionalPiType(type: Term, scopes: Scopes): PiType {
+        const reduced = type.whnf(scopes);
+        if(reduced instanceof PiType) return reduced;
+        else if(!(reduced instanceof Metavariable)) throw new Error("Expected a function type for `provisionalPiType`.");
+        const metaScopes: Scopes = {tc: reduced.localTC, vc: reduced.localVC, mc: scopes.mc};
+        const expectedSort = reduced.expectedType.whnf(metaScopes);
+        if(!(expectedSort instanceof Universe)) {
+            throw new Error("Cannot infer a provisional function type (the metavariable's expected universe is not known)");
+        }
+        const resultSort = new Universe(expectedSort.level);
+        const domain = Metavariable.fresh(resultSort, metaScopes);
+        // introduce another binder for the codomain
+        const binder = new Name("arg");
+        const x = new Variable(binder, domain);
+        const familyType = new ClosedPiType(
+            binder,
+            domain,
+            new TypeClosure(binder, domain, _ => resultSort, metaScopes, {
+                dependencies: new Set(), freeVariables: new Set()
+            }),
+            metaScopes
+        );
+        const family = Metavariable.fresh(familyType, metaScopes);
+        const codomainBody = new Call(family, x);
+        const codomain = new TypeClosure(binder, family, env => codomainBody.evaluate(env.vc), metaScopes, codomainBody);
+        const provisional = new ClosedPiType(binder, domain, codomain, metaScopes);
+        // constrain the unknown type to be this Pi type
+        if(!reduced.tryUnify(provisional, scopes)) {
+            throw new Error("Could not constrain the unknown type to a function type");
+        }
+        const resolved = reduced.whnf(scopes);
+        if(!(resolved instanceof PiType)) {
+            throw new Error("Could not resolve the unknown type into a PiType");
+        }
+        return resolved;
+    }
+}

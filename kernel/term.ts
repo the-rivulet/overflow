@@ -1,0 +1,632 @@
+/** names. every name stores a string (for me to read) and a symbol (for programs to read).
+the symbols are useful when I want to avoid accidentally causing name collisions. */
+export class Name {
+    constructor(public name: string, public id: symbol = Symbol(name)) {}
+    toString() { return this.name; }
+}
+
+/** terms, one of the fundamental part of the language. they're analogous to `Expression`s but they each come
+with a type as well. the type has to be lazily evaluated, because EVERYTHING has a type, going on and on
+infinitely without any base case... */
+export abstract class Term {
+    abstract toString(): string;
+    /** which metavariables this term depends on (used for cycle detection, and maybe other stuff in the future) */
+    abstract dependencies: ReadonlySet<symbol>;
+    /** which regular variables this term depends on (also used for cycle detection, and maybe other stuff in the future) */
+    abstract freeVariables: ReadonlySet<symbol>;
+    /** returns `true` if this is definitionally equal to `other` */
+    abstract isDefEq(other: Term, scopes: Scopes): boolean;
+    /** determines the type of this value */
+    abstract type(scopes: Scopes): Term;
+    /** evaluates this term. this may be non-pure. by default it does nothing... */
+    evaluate(vc: ValueContext): Term { return this; }
+    /** Evaluate with access to ALL contexts. most classes won't care. */
+    evaluateIn(scopes: Scopes) { return this.evaluate(scopes.vc); }
+    /** turns this term into "weak head normal form", basically `evaluate` but it does a little more work */
+    whnf(scopes: Scopes): Term {
+        const evaluated = this.evaluateIn(scopes);
+        if(evaluated == this) return this; // `evaluate` made no progress
+        return evaluated.whnf(scopes);
+    }
+    /** ok, now REALLY normalize it. one step up from `whnf` */
+    normalize(scopes: Scopes): Term {
+        const head = this.whnf(scopes);
+        if(head == this) return this; // `whnf` made no progress
+        return head.normalize(scopes);
+    }
+    unifyInner(right: Term, scopes: Scopes) { return this.isDefEq(right, scopes); }
+    /** attempt to make these definitionally equal by assigning metavariables. make sure you roll
+    back if it doesn't work, or use `tryUnify()` instead */
+    unify(other: Term, scopes: Scopes): boolean {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        // if they're already definitionally equal, no work is necessary
+        if(left == right || left.isDefEq(right, scopes)) return true;
+        // metavariables are weird so they get their own section.
+        if(left instanceof Metavariable && right instanceof Metavariable && left.name.id == right.name.id) return true;
+        if(left instanceof Metavariable && scopes.mc.assign(left, right)) return true;
+        if(right instanceof Metavariable && scopes.mc.assign(right, left)) return true;
+        // otherwise, call this term's specialized `unifyInner`
+        return left.unifyInner(right, scopes);
+    }
+    /** attempt to make these definitionally equal by assigning metavariables, roll back on failure. */
+    tryUnify(other: Term, scopes: Scopes) {
+        return scopes.mc.transaction(() => this.unify(other, scopes));
+    }
+}
+
+/** the universe type is special. it represents the "type of types". it turns out that it can't be its own
+type, because that would cause Girard's paradox. however, since the universe level system is somewhat of its
+own thing, I'll come back to it later. TODO: this. */
+export class Universe extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    /** TODO: make a better system to handle universe levels (universe level metavariables, etc etc) */
+    constructor(public level = 0) { super(); this.dependencies = new Set(); this.freeVariables = new Set(); }
+    toString() { return "Type " + this.level; }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        return left instanceof Universe && right instanceof Universe && left.level == right.level;
+    }
+    type() { return new Universe(this.level + 1); }
+    normalize() { return this; }
+}
+
+/** the type context stores variables and their assigned types. */
+export class TypeContext {
+    constructor(public map: Map<symbol, Term> = new Map(), public parent?: TypeContext) {}
+    get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    has(id: symbol) { return this.get(id) != undefined; }
+    extend(id: symbol, type: Term) { return new TypeContext(new Map([[id, type]]), this); }
+    ids(): Set<symbol> {
+        const result = this.parent?.ids() ?? new Set<symbol>();
+        for(const id of this.map.keys()) result.add(id);
+        return result;
+    }
+    containsContext(other: TypeContext) {
+        return [...other.ids()].every(id => this.has(id));
+    }
+}
+/** the value context stores variables and their assigned values (if those are known). yes, I realize that it
+looks exactly like `TypeContext`... trust me, they're different in some way, maybe. */
+export class ValueContext {
+    constructor(public map: Map<symbol, Term> = new Map(), public parent?: ValueContext) {}
+    get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    extend(id: symbol, value: Term) { return new ValueContext(new Map([[id, value]]), this); }
+}
+/** the meta context stores metavariables' assigned values (if they have them). */
+export class MetaContext {
+    private map = new Map<symbol, Term>();
+    private dependencies = new Map<symbol, Set<symbol>>();
+    private declarations = new Map<symbol, Metavariable>();
+    register(meta: Metavariable) {
+        const id = meta.name.id;
+        if(this.declarations.has(id)) throw new Error(`Metavariable ${meta.toString()} is already registered`);
+        this.declarations.set(id, meta);
+        this.dependencies.set(id, new Set());
+    }
+    get(id: symbol) { return this.map.get(id); }
+    getDeclaration(id: symbol) { return this.declarations.get(id); }
+    dependsOn(start: symbol, target: symbol, visited = new Set<symbol>()): boolean {
+        if(start == target) return true;
+        if(visited.has(start)) return false;
+        visited.add(start);
+        return (this.dependencies.get(start)?.values() ?? []).some(d => this.dependsOn(d, target, visited));
+    }
+    dependenciesOf(id: symbol): ReadonlySet<symbol> {
+        return this.dependencies.get(id) ?? new Set();
+    }
+    /** determines whether an assignment is valid without actually doing it */
+    canAssign(meta: Metavariable, solution: Term) {
+        const id = meta.name.id;
+        if(this.declarations.get(id) != meta) return false;
+        if(this.map.has(id)) return false;
+        if(solution.freeVariables.values().some(vid => !meta.localTC.has(vid))) return false;
+        for(const dependency of solution.dependencies) {
+            const dependencyMeta = this.declarations.get(dependency);
+            if(this.dependsOn(dependency, id)) return false;
+            else if(dependencyMeta == undefined) return false;
+            else if(!meta.localTC.containsContext(dependencyMeta.localTC)) return false;
+        }
+        const localScopes: Scopes = {tc: meta.localTC, vc: meta.localVC, mc: this};
+        const actualType = solution.type(localScopes);
+        const expectedType = meta.expectedType.evaluate(meta.localVC);
+        return actualType.isDefEq(expectedType, localScopes);
+    }
+    /** commits a new assignment if it is valid, returns `false` if not */
+    assign(meta: Metavariable, solution: Term) {
+        const id = meta.name.id;
+        if(!this.canAssign(meta, solution)) { return false; }
+        this.map.set(id, solution);
+        this.dependencies.set(id, new Set(solution.dependencies));
+        return true;
+    }
+    /** save a copy of this `MetaContext` to be restored later in case of failure */
+    snapshot(): MetaSnapshot {
+        return {
+            solutions: new Map(this.map),
+            dependencies: new Map([...this.dependencies].map(([id, deps]) => [id, new Set(deps)]))
+        };
+    }
+    /** restore the earlier snapshot */
+    restore(snapshot: MetaSnapshot) {
+        this.map = new Map(snapshot.solutions);
+        this.dependencies = new Map([...snapshot.dependencies].map(([id, deps]) => [id, new Set(deps)]));
+    }
+    /** combination of `snapshot` and `restore`. calls a function, undoing its changes if it returns
+    `false` or an error */
+    transaction(action: () => boolean): boolean {
+        const before = this.snapshot();
+        try {
+            const result = action();
+            if(!result) this.restore(before);
+            return result;
+        } catch(error) {
+            this.restore(before);
+            throw error;
+        }
+    }
+    /** helper for showing which metavariables haven't been solved yet */
+    findUnsolvedMetavariables(terms: Term[]): Metavariable[] {
+        const pending: symbol[] = [];
+        for(const term of terms) pending.push(...term.dependencies);
+        const visited = new Set<symbol>(), found = new Map<symbol, Metavariable>();
+        while(pending.length) {
+            const id = pending.pop()!;
+            if(visited.has(id)) continue; else visited.add(id);
+            const declaration = this.getDeclaration(id);
+            if(declaration == undefined) continue;
+            else if(this.get(id) == undefined) found.set(id, declaration);
+            for(const dependency of this.dependenciesOf(id)) pending.push(dependency);
+            for(const dependency of declaration.expectedType.dependencies) pending.push(dependency);
+        }
+        return [...found.values()];
+    }
+}
+/** sometimes the `MetaContext` needs to be reverted to its previous state after a partial assignment */
+interface MetaSnapshot {
+    solutions: Map<symbol, Term>;
+    dependencies: Map<symbol, Set<symbol>>;
+}
+
+/** all scopes combined into one! the ultimate scope! */
+export interface Scopes { tc: TypeContext; vc: ValueContext; mc: MetaContext; }
+
+/** metavariables, probably the part of this that I've rewritten the most times. they're complicated!
+metavariables hold the `Environment` in which they were defined, because they can only reference
+those. wouldn't want something to go out of scope before it gets resolved... */
+export class Metavariable extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public name: Name, public expectedType: Term, public localTC: TypeContext, public localVC: ValueContext) {
+        super();
+        this.dependencies = new Set([this.name.id, ...this.expectedType.dependencies]);
+        this.freeVariables = new Set(this.expectedType.freeVariables);
+    }
+    toString() { return "?" + this.name.name; }
+    isDefEq(other: Term) { return other instanceof Metavariable && this.name.id == other.name.id; }
+    type() { return this.expectedType; }
+    whnf(scopes: Scopes) {
+        const id = this.name.id, solution = scopes.mc.get(id);
+        if(solution == undefined) return this;
+        const declaration = scopes.mc.getDeclaration(id);
+        if(declaration == undefined) throw new Error(`Metavariable ${this.name.name} is not registered`);
+        const localScopes: Scopes = {
+            ...scopes,
+            tc: declaration.localTC,
+            vc: declaration.localVC
+        };
+        return solution.whnf(localScopes);
+    }
+    static fresh(expectedType: Term, scopes: Scopes) {
+        const meta = new Metavariable(new Name(`m${nextMetaId++}`), expectedType, scopes.tc, scopes.vc);
+        scopes.mc.register(meta);
+        return meta;
+    }
+}
+let nextMetaId = 0; // increment when a metavariable is created
+
+/** regular variables. these are a little bit simpler than the meta kind. */
+export class Variable extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public name: Name, public declaredType: Term) {
+        super();
+        // analogous to `Metavariable`...
+        this.dependencies = new Set(this.declaredType.dependencies);
+        this.freeVariables = new Set([this.name.id, ...this.declaredType.freeVariables]);
+    }
+    toString() { return this.name.name; }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(left instanceof Variable && right instanceof Variable) {
+            return left.name.id == right.name.id;
+        }
+        else if(left instanceof Variable || right instanceof Variable) {
+            return false; // if one is a variable, and the other isn't, then they're not `defEq`
+        }
+        // the variables both evaluated into non-variable things, so let's check those
+        return left.isDefEq(right, scopes);
+    }
+    type(scopes: Scopes) { return this.declaredType.evaluateIn(scopes); }
+    evaluate(vc: ValueContext): Term { return vc.get(this.name.id) ?? this; }
+    /** add this variable and its types to the scope list */
+    addTo(scopes: Scopes): Scopes {
+        return {
+            ...scopes,
+            tc: scopes.tc.extend(this.name.id, this.declaredType),
+            vc: scopes.vc.extend(this.name.id, this)
+        };
+    }
+    whnf(scopes: Scopes): Term {
+        const id = this.name.id, value = this.evaluateIn(scopes);
+        if(value == this || (value instanceof Variable && value.name.id == id)) return value;
+        else return value.whnf(scopes);
+    }
+    normalize(scopes: Scopes): Term {
+        const head = this.whnf(scopes);
+        if(head instanceof Variable && head.name.id == this.name.id) return head;
+        return head.normalize(scopes);
+    }
+}
+
+export interface TermMetadata {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+}
+export function captureMetadata(
+    sourceDependencies: ReadonlySet<symbol>,
+    sourceFreeVariables: ReadonlySet<symbol>,
+    ctx: ValueContext,
+    bound?: symbol
+): TermMetadata {
+    const dependencies = new Set(sourceDependencies), freeVariables = new Set<symbol>();
+    const visiting = new Set<symbol>(), visited = new Set<symbol>();
+    function visit(id: symbol): void {
+        if(id == bound) return;
+        if(visiting.has(id)) { freeVariables.add(id); return; } // a cycle!
+        if(visited.has(id)) return;
+        const value = ctx.get(id);
+        if(value == undefined) { freeVariables.add(id); visited.add(id); return; }
+        visiting.add(id);
+        // include its dependencies...
+        for(const d of value.dependencies) { dependencies.add(d); }
+        // ...and recursively visit its free variables
+        for(const nested of value.freeVariables) { visit(nested); }
+        // finished!
+        visiting.delete(id);
+        visited.add(id);
+    }
+    for(const id of sourceFreeVariables) { visit(id); }
+    return {dependencies, freeVariables};
+}
+
+/** closures hold an expression, its `ValueContext`, and the name of an argument waiting to be bound.
+you can then call `apply` to bind the argument and resolve the term. closures can have whatever `compute`
+you want, but usually it's something like `env => something.something(env)` */
+export class Closure implements TermMetadata {
+    private readonly metadata: TermMetadata;
+    constructor(
+        public binder: Name,
+        public compute: (env: ValueContext) => Term,
+        public ctx: ValueContext,
+        source: TermMetadata
+    ) {
+        this.metadata = captureMetadata(source.dependencies, source.freeVariables, ctx, binder.id);
+    }
+    get dependencies() { return this.metadata.dependencies; }
+    get freeVariables() { return this.metadata.freeVariables; }
+    toString() { return this.compute(this.ctx).toString(); }
+    getEnv(argument: Term, baseCtx = this.ctx) { return baseCtx.extend(this.binder.id, argument); }
+    apply(argument: Term, baseCtx = this.ctx) { return this.compute(this.getEnv(argument, baseCtx)); }
+    onVariable(neutral: Variable) {
+        const baseCtx = this.ctx.extend(neutral.name.id, neutral);
+        return this.apply(neutral, baseCtx);
+    }
+}
+
+/** variant of `Closure` that captures the FULL scope */
+export class TypeClosure implements TermMetadata {
+    private readonly metadata: TermMetadata;
+    constructor(
+        public binder: Name,
+        public inType: Term,
+        public compute: (scopes: Scopes) => Term,
+        public scopes: Scopes,
+        source: TermMetadata
+    ) {
+        this.metadata = captureMetadata(source.dependencies, source.freeVariables, scopes.vc, binder.id);
+    }
+    get dependencies() { return this.metadata.dependencies; }
+    get freeVariables() { return this.metadata.freeVariables; }
+    toString() { return this.compute(this.scopes).toString(); }
+    getScopes(argument: Term, baseScopes = this.scopes): Scopes {
+        return {
+            ...baseScopes,
+            tc: baseScopes.tc.extend(this.binder.id, this.inType),
+            vc: baseScopes.vc.extend(this.binder.id, argument)
+        };
+    }
+    apply(argument: Term, baseScopes = this.scopes) { return this.compute(this.getScopes(argument, baseScopes)); }
+    onVariable(neutral: Variable, baseScopes = this.scopes) { return this.apply(neutral, baseScopes); }
+}
+
+export class PiType extends Term {
+    protected universeSort(scopes: Scopes) {
+        const baseScopes = this.outType.scopes;
+        const currentScopes: Scopes = {
+            ...baseScopes,
+            ...scopes,
+            tc: baseScopes.tc,
+            vc: baseScopes.vc
+        };
+        const domain = this.inType.evaluate(currentScopes.vc);
+        const domainSort = domain.type(currentScopes).whnf(currentScopes);
+        if(!(domainSort instanceof Universe)) {
+            throw new Error(`Expected function domain to be a type, but it was ${domain.toString()}`);
+        }
+        const fresh = new Variable(new Name(`_${this.binder.name}`), domain);
+        const codomain = this.outType.apply(fresh, currentScopes);
+        const codomainSort = codomain.type(this.outType.getScopes(fresh, currentScopes)).whnf(this.outType.getScopes(fresh, currentScopes));
+        if(!(codomainSort instanceof Universe)) {
+            throw new Error(`Expected function codomain to be a type, but it was ${codomain.toString()}`);
+        }
+        return new Universe(Math.max(domainSort.level, codomainSort.level));
+    }
+    ownDependencies: ReadonlySet<symbol>;
+    ownFreeVars: ReadonlySet<symbol>;
+    constructor(public binder: Name, public inType: Term, public outType: TypeClosure, public implicit = false) {
+        super();
+        this.ownDependencies = new Set([...this.inType.dependencies, ...this.outType.dependencies]);
+        this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.outType.freeVariables]);
+    }
+    get dependencies() { return this.ownDependencies; }
+    get freeVariables() { return this.ownFreeVars; }
+    toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(!(left instanceof PiType && right instanceof PiType)) return false;
+        if(!left.inType.isDefEq(right.inType, scopes)) return false;
+        const fresh = new Variable(new Name(`_${left.binder.name}`), left.inType);
+        const leftCodomain = left.outType.onVariable(fresh, {...left.outType.scopes, mc: scopes.mc});
+        const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
+        const scopes2 = fresh.addTo(scopes);
+        return leftCodomain.isDefEq(rightCodomain, scopes2);
+    }
+    type(scopes: Scopes) { return this.universeSort(scopes); }
+    evaluate(vc: ValueContext) { return this.evaluateIn({...this.outType.scopes, vc}); }
+    evaluateIn(scopes: Scopes) {
+        const capturedScopes: Scopes = {...this.outType.scopes, ...scopes};
+        return new ClosedPiType(
+            this.binder,
+            this.inType.evaluateIn(scopes),
+            new TypeClosure(
+                this.binder,
+                this.inType,
+                innerScopes => this.outType.compute(innerScopes),
+                capturedScopes,
+                this.outType
+            ),
+            capturedScopes,
+            this.implicit
+        );
+    }
+    normalize(scopes: Scopes) {
+        const baseScopes = this.outType.scopes;
+        const normalizedInput = this.inType.normalize(baseScopes);
+        const normalizedOutput = new TypeClosure(
+            this.binder,
+            normalizedInput,
+            innerScopes => {
+                const original = this.outType.compute(innerScopes);
+                return original.normalize(innerScopes);
+            },
+            baseScopes,
+            this.outType
+        );
+        return new PiType(this.binder, normalizedInput, normalizedOutput, this.implicit);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        if(!(right instanceof PiType)) return false;
+        else if(!this.inType.unify(right.inType, scopes)) return false;
+        const fresh = new Variable(new Name("unifier"), this.inType);
+        const scopes2 = fresh.addTo(scopes);
+        const leftCodomain = this.outType.onVariable(fresh, {...this.outType.scopes, mc: scopes.mc});
+        const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
+        return leftCodomain.unify(rightCodomain, scopes2);
+    }
+}
+/** ...and once they're `evaluate`d, they capture their context */
+export class ClosedPiType extends PiType {
+    private readonly capturedMetadata: TermMetadata;
+    constructor(binder: Name, inType: Term, outType: TypeClosure, public myScopes: Scopes, implicit = false) {
+        super(binder, inType, outType, implicit);
+        this.capturedMetadata = captureMetadata(
+            new Set([...inType.dependencies, ...outType.dependencies]),
+            new Set([...inType.freeVariables, ...outType.freeVariables]),
+            myScopes.vc,
+            binder.id
+        );
+    }
+    get dependencies() { return this.capturedMetadata.dependencies; }
+    get freeVariables() { return this.capturedMetadata.freeVariables; }
+    type(scopes: Scopes) {
+        return this.universeSort({...scopes, ...this.myScopes, mc: scopes.mc});
+    }
+    evaluate() { return this; }
+    evaluateIn() { return this; }
+    normalize(scopes: Scopes) {
+        const baseScopes = {...scopes, ...this.myScopes, mc: scopes.mc};
+        const normalizedInput = this.inType.normalize(baseScopes);
+        const normalizedOutput = new TypeClosure(
+            this.binder,
+            normalizedInput,
+            innerScopes => this.outType.compute(innerScopes).normalize(innerScopes),
+            baseScopes,
+            this.outType
+        );
+        return new ClosedPiType(this.binder, normalizedInput, normalizedOutput, baseScopes, this.implicit);
+    }
+}
+
+/** dependent functions */
+export class Pi extends Term {
+    ownDependencies: ReadonlySet<symbol>;
+    ownFreeVars: ReadonlySet<symbol>;
+    constructor(public binder: Name, public inType: Term, public body: Term, public implicit = false) {
+        super();
+        this.ownDependencies = new Set([...this.inType.dependencies, ...this.body.dependencies]);
+        this.ownFreeVars = new Set([...this.inType.freeVariables, ...this.body.freeVariables.values().filter(x => x != this.binder.id)]);
+    }
+    get dependencies() { return this.ownDependencies; }
+    get freeVariables() { return this.ownFreeVars; }
+    toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(!(left instanceof Pi && right instanceof Pi)) return false;
+        else if(!left.inType.isDefEq(right.inType, scopes)) return false;
+        const fresh = new Variable(new Name(`_${left.binder.name}`), left.inType);
+        const scopes2 = fresh.addTo(scopes);
+        const leftClosure = left.closure(scopes.vc), rightClosure = right.closure(scopes.vc);
+        const leftBody = leftClosure.onVariable(fresh), rightBody = rightClosure.onVariable(fresh);
+        return leftBody.isDefEq(rightBody, scopes2);
+    }
+    type(scopes: Scopes) {
+        const domain = this.inType.evaluate(scopes.vc);
+        const outType = new TypeClosure(
+            this.binder,
+            domain,
+            innerScopes => this.body.type(innerScopes),
+            scopes,
+            this.body
+        );
+        return new ClosedPiType(this.binder, domain, outType, scopes, this.implicit);
+    }
+    /** constructs a closure, usually as a fallback for `ClosedPi.closure` */
+    closure(fallbackCtx: ValueContext) {
+        return new Closure(this.binder, env => this.body.evaluate(env), fallbackCtx, this.body);
+    }
+    /** prefer `evaluateIn` when possible. */
+    evaluate(vc: ValueContext) {
+        return this.evaluateIn({tc: new TypeContext(), vc, mc: new MetaContext()});
+    }
+    evaluateIn(scopes: Scopes) {
+        return new ClosedPi(this.binder, this.inType.evaluate(scopes.vc), this.body, scopes, this.implicit);
+    }
+    normalize(scopes: Scopes) {
+        const baseCtx = scopes.vc;
+        const localScopes = {...scopes, vc: baseCtx};
+        const normalizedInput = this.inType.normalize(localScopes);
+        const neutral = new Variable(this.binder, normalizedInput);
+        const bodyCtx = baseCtx.extend(this.binder.id, neutral);
+        const normalizedBody = this.body.normalize({...scopes, vc: bodyCtx});
+        return new Pi(this.binder, normalizedInput, normalizedBody, this.implicit);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        if(!(right instanceof Pi)) return false;
+        else if(!this.inType.unify(right.inType, scopes)) return false;
+        const fresh = new Variable(new Name("unifier"), this.inType);
+        const scopes2 = fresh.addTo(scopes);
+        // get the closure for each environment
+        const leftClosure = this.closure(scopes.vc), rightClosure = right.closure(scopes.vc);
+        // and instantiate them both on the dummy variable
+        const leftBody = leftClosure.onVariable(fresh), rightBody = rightClosure.onVariable(fresh);
+        return leftBody.unify(rightBody, scopes2);
+    }
+}
+/** a version of `Pi` that has captured the context given to it from `evaluate` */
+export class ClosedPi extends Pi {
+    private readonly capturedMetadata: TermMetadata;
+    constructor(binder: Name, inType: Term, body: Term, public myScopes: Scopes, implicit = false) {
+        super(binder, inType, body, implicit);
+        this.capturedMetadata = captureMetadata(
+            new Set([...inType.dependencies, ...body.dependencies]),
+            new Set([...inType.freeVariables, ...body.freeVariables]),
+            myScopes.vc,
+            binder.id
+        );
+    }
+    toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
+    get dependencies() { return this.capturedMetadata.dependencies; }
+    get freeVariables() { return this.capturedMetadata.freeVariables; }
+    type(scopes: Scopes) {
+        const capturedScopes: Scopes = {...this.myScopes, mc: scopes.mc};
+        const domain = this.inType;
+        const outType = new TypeClosure(
+            this.binder,
+            domain,
+            innerScopes => this.body.type(innerScopes),
+            capturedScopes,
+            this.body
+        );
+        return new ClosedPiType(this.binder, domain, outType, capturedScopes, this.implicit);
+    }
+    closure() {
+        return new Closure(this.binder, env => this.body.evaluate(env), this.myScopes.vc, this.body);
+    }
+    evaluate() { return this; }
+    evaluateIn() { return this; } // for some reason this is necessary to avoid a stack overflow
+    normalize(scopes: Scopes) {
+        const baseScopes: Scopes = {...this.myScopes, mc: scopes.mc };
+        const normalizedInput = this.inType.normalize(baseScopes);
+        const neutral = new Variable(this.binder, normalizedInput);
+        const bodyScopes = neutral.addTo(baseScopes);
+        const normalizedBody = this.body.normalize(bodyScopes);
+        return new ClosedPi(this.binder, normalizedInput, normalizedBody, baseScopes, this.implicit);
+    }
+}
+
+/** call a function on an argument and return the result */
+export class Call extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public func: Term, public arg: Term) {
+        super();
+        this.dependencies = new Set([...this.func.dependencies, ...this.arg.dependencies]);
+        this.freeVariables = new Set([...this.func.freeVariables, ...this.arg.freeVariables]);
+    }
+    toString() { return `(${this.func}) (${this.arg})`; }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(left instanceof Call && right instanceof Call) {
+            return left.func.isDefEq(right.func, scopes) && left.arg.isDefEq(right.arg, scopes);
+        }
+        // if one side didn't get reduced but the other did, then they must not be equal
+        else if(left instanceof Call || right instanceof Call) {
+            return false;
+        }
+        // both applications reduced to other terms, so check them again
+        return left.isDefEq(right, scopes);
+    }
+    type(scopes: Scopes) {
+        const functionType = this.func.type(scopes).whnf(scopes);
+        if(!(functionType instanceof PiType)) throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
+        const capturedScopes: Scopes = {...functionType.outType.scopes, mc: scopes.mc};
+        return functionType.outType.apply(this.arg.evaluateIn(scopes), capturedScopes);
+    }
+    evaluate(vc: ValueContext) {
+        const func = this.func.evaluate(vc);
+        const arg = this.arg.evaluate(vc);
+        if(func instanceof ClosedPi) return func.closure().apply(arg);
+        else return new Call(func, arg);
+    }
+    whnf(scopes: Scopes): Term {
+        const func = this.func.whnf(scopes);
+        if(func instanceof ClosedPi) {
+            const argument = this.arg.evaluateIn(scopes);
+            const closure = func.closure();
+            const env = closure.getEnv(argument);
+            const body = closure.compute(env);
+            return body.whnf({...scopes, vc: env});
+        }
+        // otherwise the application is neutral/irreducible
+        else return new Call(func, this.arg);
+    }
+    normalize(scopes: Scopes) {
+        const head = this.whnf(scopes);
+        if(head instanceof Call) return new Call(head.func.normalize(scopes), head.arg.normalize(scopes));
+        else return head.normalize(scopes);
+    }
+    unifyInner(right: Term, scopes: Scopes) {
+        return right instanceof Call && this.func.unify(right.func, scopes) && this.arg.unify(right.arg, scopes);
+    }
+}
