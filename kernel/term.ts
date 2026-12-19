@@ -206,17 +206,33 @@ export class Metavariable extends Term {
     toString() { return "?" + this.name.name; }
     isDefEq(other: Term) { return other instanceof Metavariable && this.name.id == other.name.id; }
     type() { return this.expectedType; }
-    override whnf(scopes: Scopes) {
-        const id = this.name.id, solution = scopes.mc.get(id);
-        if(solution == undefined) return this;
-        const declaration = scopes.mc.getDeclaration(id);
+    private solutionScopes(scopes: Scopes): Scopes | undefined {
+        const declaration = scopes.mc.getDeclaration(this.name.id);
         if(declaration == undefined) throw new Error(`Metavariable ${this.name.name} is not registered`);
-        const localScopes: Scopes = {
-            ...scopes,
-            tc: declaration.localTC,
-            vc: declaration.localVC
-        };
-        return solution.whnf(localScopes);
+        const values = new Map<symbol, Term>();
+        // ok I just learned that you can do `for`s like this
+        // this is chaotic evil programming
+        // probably not going to do this again but it's weirdly convenient here
+        for(let current: ValueContext | undefined = scopes.vc; current != undefined; current = current.parent) {
+            for(const [variable, value] of current.map) {
+                if(!values.has(variable)) values.set(variable, value);
+            }
+        }
+        for(let current: ValueContext | undefined = declaration.localVC; current != undefined; current = current.parent) {
+            for(const [variable, value] of current.map) {
+                if(!values.has(variable)) values.set(variable, value);
+            }
+        }
+        return {...scopes, tc: declaration.localTC, vc: new ValueContext(values)};
+    }
+    override evaluateIn(scopes: Scopes): Term {
+        const solution = scopes.mc.get(this.name.id);
+        if(solution == undefined) return this;
+        return solution.evaluateIn(this.solutionScopes(scopes)!);
+    }
+    override whnf(scopes: Scopes): Term {
+        const evaluated = this.evaluateIn(scopes);
+        return evaluated == this ? this : evaluated.whnf(scopes);
     }
     static fresh(expectedType: Term, scopes: Scopes) {
         const meta = new Metavariable(new Name(`m${nextMetaId++}`), expectedType, scopes.tc, scopes.vc);
@@ -564,6 +580,16 @@ export class ClosedPi extends Pi {
     override closure() {
         return new Closure(this.binder, env => this.body.evaluate(env), this.myScopes.vc, this.body);
     }
+    /** use the caller's `MetaContext`, but add my binder to it */
+    applicationScopes(argument: Term, callerScopes: Scopes): Scopes {
+        const capturedScopes: Scopes = {...this.myScopes, mc: callerScopes.mc};
+        return {...capturedScopes, vc: capturedScopes.vc.extend(this.binder.id, argument)};
+    }
+    /** apply using a different set of scopes */
+    applyIn(argument: Term, callerScopes: Scopes) {
+        const bodyScopes = this.applicationScopes(argument, callerScopes);
+        return this.body.evaluateIn(bodyScopes);
+    }
     override evaluate() { return this; }
     override evaluateIn() { return this; } // for some reason this is necessary to avoid a stack overflow
     override normalize(scopes: Scopes) {
@@ -614,7 +640,7 @@ export class Call extends Term {
     override evaluateIn(scopes: Scopes) {
         const func = this.func.evaluateIn(scopes);
         const arg = this.arg.evaluateIn(scopes);
-        if(func instanceof ClosedPi) return func.closure().apply(arg);
+        if(func instanceof ClosedPi) return func.applyIn(arg, scopes);
         // return `this` if nothing has changed
         else return func == this.func && arg == this.arg ? this : new Call(func, arg);
     }
@@ -622,10 +648,9 @@ export class Call extends Term {
         const func = this.func.whnf(scopes);
         if(func instanceof ClosedPi) {
             const argument = this.arg.evaluateIn(scopes);
-            const closure = func.closure();
-            const env = closure.getEnv(argument);
-            const body = closure.compute(env);
-            return body.whnf({...scopes, vc: env});
+            const bodyScopes = func.applicationScopes(argument, scopes);
+            const body = func.body.evaluateIn(bodyScopes);
+            return body.whnf(bodyScopes);
         }
         // otherwise the application is neutral/irreducible
         else return func == this.func ? this : new Call(func, this.arg);

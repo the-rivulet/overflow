@@ -1,11 +1,10 @@
 import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
-import { InductiveRec } from "../inductive/recursor.js";
-import { applyMany, Call, MetaContext, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { Name, Scopes, Term, Universe } from "../kernel/term.js";
 
 const eqTypeParameter = new Name("A");
 const eqLeftParameter = new Name("x");
 const eqRightIndex = new Name("y");
-/** refl : (A : Type 0) -> (x : A) -> Eq A x x  */
+/** refl : {A : Type 0} -> (x : A) -> Eq A x x  */
 export const reflConstructor: ConstructorDefinition = {
     name: new Name("refl"),
     fields: [],
@@ -14,7 +13,7 @@ export const reflConstructor: ConstructorDefinition = {
 export const eqDefinition = new InductiveDefinition(
     new Name("Eq"), 0,
     [
-        {binder: eqTypeParameter, type: _ => new Universe(0)},
+        {binder: eqTypeParameter, type: _ => new Universe(0), implicit: true},
         {binder: eqLeftParameter, type: scopes => scopedValue(scopes, eqTypeParameter)}
     ],
     [{binder: eqRightIndex, type: scopes => scopedValue(scopes, eqTypeParameter)}],

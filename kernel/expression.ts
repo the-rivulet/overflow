@@ -1,3 +1,4 @@
+import { urlToHttpOptions } from "node:url";
 import { Call, ClosedPiType, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
 
 /** expressions, one of the fundamental parts of the language. this is the part that is directly written. */
@@ -11,7 +12,7 @@ export abstract class Expression {
         const checked = this.check(scopes);
         const actualType = checked.type(scopes);
         if(!actualType.tryUnify(expectedType, scopes)) {
-            throw new Error(`Expected an expression of type ${expectedType.toString()}, but it was ${actualType.toString()}`);
+            throw new Error(`Expected an expression of type ${expectedType.toString()}, but ${this.toString()}'s type was ${actualType.toString()}`);
         } else return checked;
     }
     /** convenience for .check(s).evaluateIn(s) */
@@ -51,7 +52,7 @@ export function insertLeadingImplicitArguments(term: Term, scopes: Scopes) {
 
 /** the expression for constructing a `PiType` */
 export class PiTypeExpr extends Expression {
-    constructor(public binder: Name, public inType: Expression, public outType: Expression) { super(); }
+    constructor(public binder: Name, public inType: Expression, public outType: Expression, public implicit = false) { super(); }
     toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
     check(scopes: Scopes) {
         const inType = this.inType.check(scopes).evaluateIn(scopes);
@@ -69,33 +70,39 @@ export class PiTypeExpr extends Expression {
         return new PiType(
             this.binder,
             inType,
-            new TypeClosure(this.binder, inType, innerScopes => outType.evaluateIn(innerScopes), scopes, outType)
+            new TypeClosure(this.binder, inType, innerScopes => outType.evaluateIn(innerScopes), scopes, outType),
+            this.implicit
         );
     }
-    static all(params: ([Name, Expression])[], result: Expression) {
-        return params.reduceRight((current, arg) => new PiTypeExpr(...arg, current), result);
+    static all(params: ([Name, Expression, boolean?])[], result: Expression) {
+        return params.reduceRight((current, arg) => new PiTypeExpr(arg[0], arg[1], current, arg[2]), result);
     }
 }
 
 /** an `Expression` that constructs a dependent function */
 export class PiExpr extends Expression {
-    public binder: Name;
     public inType: Expression | undefined;
     public body: Expression;
+    public implicit: boolean;
     // overloads to handle either passing an expected type or not
-    constructor(binder: Name, body: Expression);
-    constructor(binder: Name, inType: Expression, body: Expression);
+    constructor(binder: Name, body: Expression, implicit?: boolean);
+    constructor(binder: Name, inType: Expression, body: Expression, implicit?: boolean);
     // handle both overloads at once
-    constructor(binder: Name, inTypeOrBody: Expression, body?: Expression) {
+    constructor(public binder: Name, inTypeOrBody: Expression, bodyOrImplicit?: Expression | boolean, implicit = false) {
         super();
-        this.binder = binder;
         // assign properties based on which overload was used
-        if(body == undefined) {
+        if(bodyOrImplicit == undefined) {
             this.inType = undefined;
             this.body = inTypeOrBody;
+            this.implicit = implicit;
+        } else if(typeof bodyOrImplicit == "boolean") {
+            this.inType = undefined;
+            this.body = inTypeOrBody;
+            this.implicit = bodyOrImplicit;
         } else {
             this.inType = inTypeOrBody;
-            this.body = body;
+            this.body = bodyOrImplicit;
+            this.implicit = implicit;
         }
     }
     toString() {
@@ -118,7 +125,7 @@ export class PiExpr extends Expression {
             vc: scopes.vc.extend(this.binder.id, neutral)
         };
         const body = this.body.check(scopes2);
-        return new Pi(this.binder, inType, body);
+        return new Pi(this.binder, inType, body, this.implicit);
     }
     override verify(scopes: Scopes, expectedType: Term) {
         const expected = expectedType.whnf(scopes);
@@ -151,7 +158,7 @@ export class PiExpr extends Expression {
                 vc: scopes.vc.extend(this.binder.id, neutral)
             };
             const body = this.body.verify(bodyScopes, expectedBodyType);
-            checked = new Pi(this.binder, domain, body);
+            checked = new Pi(this.binder, domain, body, this.implicit);
             return true;
         });
         if(!success || checked == undefined) {
@@ -159,8 +166,12 @@ export class PiExpr extends Expression {
         }
         return checked;
     }
-    static all(params: ([Name] | [Name, Expression])[], result: Expression) {
-        return params.reduceRight((current, arg) => arg.length == 1 ? new PiExpr(arg[0], current) : new PiExpr(...arg, current), result);
+    static all(params: ([Name] | [Name, boolean] | [Name, Expression, boolean?])[], result: Expression) {
+        return params.reduceRight((current, arg) =>
+            (arg.length == 1 ? new PiExpr(arg[0], current) : 
+            typeof arg[1] == "boolean" ? new PiExpr(arg[0], current, arg[1]) :
+            new PiExpr(arg[0], arg[1], current, arg[2] ?? false)), result
+        );
     }
 }
 

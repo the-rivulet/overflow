@@ -21,14 +21,14 @@ export function buildAddZeroRightExpression() {
     const addAt = (value: Expression) => CallExpr.all(add, value, zero);
 
     const motive = new PiExpr(motiveName, Nat, eq(addAt(m), m));
-    const zeroCase = CallExpr.all(reflCons, Nat, zero);
+    const zeroCase = CallExpr.all(reflCons, zero);
 
     const ihType = eq(addAt(predecessor), predecessor);
     const succFunction = new PiExpr(succArgumentName, Nat, new CallExpr(succ, succArg));
     const successorCase = PiExpr.all([
         [predecessorName, Nat],
         [ihName, ihType]
-    ], CallExpr.all(congr, Nat, Nat, succFunction, addAt(predecessor), predecessor, ih));
+    ], CallExpr.all(congr, succFunction, addAt(predecessor), predecessor, ih));
 
     const recursor = new InductiveRecExpr(natDefinition, motive, new Map([
         [zeroCons.name.id, zeroCase],

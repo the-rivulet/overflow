@@ -1,5 +1,5 @@
 import { Call, emptyScopes, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "../kernel/term.js";
-import { InductiveRec } from "../inductive/recursor.js";
+import { InductiveRec, InductiveRecExpr } from "../inductive/recursor.js";
 import { eqDefinition, eqType, refl, reflConstructor } from "../prelude/eq.js";
 import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
 
@@ -49,66 +49,50 @@ J :
     -> (y : A) // the second object
     -> (p : Eq A x y -> P y p) // x = y means that it's true about y too
 */
-function buildJTerm(): Term {
-    const typeBinder = new Name("J_A"), type = new Variable(typeBinder, new Universe(0));
-    const typeScopes = type.addTo(emptyScopes());
+function buildJExpression() {
+    const aName = new Name("J_A"), xName = new Name("J_x");
+    const motiveName = new Name("J_P"), baseName = new Name("J_d");
+    const yName = new Name("J_y"), proofName = new Name("J_p");
+    const motiveYName = new Name("J_motive_y"), motiveProofName = new Name("J_motive_p");
 
-    const leftBinder = new Name("J_x"), left = new Variable(leftBinder, type);
-    const leftScopes = left.addTo(typeScopes);
+    const A = new IdExpr(aName), x = new IdExpr(xName), y = new IdExpr(yName);
+    const proof = new IdExpr(proofName), P = new IdExpr(motiveName), reflCons = new IdExpr(reflConstructor.name);
+    const my = new IdExpr(motiveYName), mp = new IdExpr(motiveProofName), ed = new IdExpr(eqDefinition.name);
 
-    const motiveBinder = new Name("J_P"), motiveType = buildJMotiveType(type, left, leftScopes);
-    const motive = new Variable(motiveBinder, motiveType);
+    const eq = (left: Expression, right: Expression) => CallExpr.all(ed, A, left, right);
+    const reflExpr = (value: Expression) => CallExpr.all(reflCons, value);
 
-    const reflexivity = refl(type, left);
-    const baseCaseType = new Call(new Call(motive, left), reflexivity), baseCaseBinder = new Name("J_d");
-    const baseCase = new Variable(baseCaseBinder, baseCaseType);
-
-    const rightBinder = new Name("J_y"), right = new Variable(rightBinder, type);
-
-    const proofBinder = new Name("J_p");
-    const proofType = eqType(type, left, right), proof = new Variable(proofBinder, proofType);
-
-    const motiveRightBinder = new Name("J_motive_y");
-    const motiveRight = new Variable(motiveRightBinder, type);
-    const motiveProofBinder = new Name("J_motive_p");
-    const motiveProof = new Variable(
-        motiveProofBinder,
-        eqType(type, left, motiveRight)
-    );
-    const recursorMotive = new Pi(motiveRightBinder, type, new Pi(
-        motiveProofBinder,
-        eqType(type, left, motiveRight),
-        new Call(new Call(motive, motiveRight), motiveProof)
+    const motiveType = new PiTypeExpr(motiveYName, A, new PiTypeExpr(
+        motiveProofName, eq(x, my), new UniverseExpr()
     ));
-
-    const recursor = new InductiveRec(
-        eqDefinition,
-        [type, left],
-        recursorMotive,
-        new Map([[reflConstructor.name.id, baseCase]]),
-        proof
+    const baseType = CallExpr.all(P, x, reflExpr(x));
+    const recursorMotive = PiExpr.all([
+        [motiveYName, A],
+        [motiveProofName, eq(x, my)]
+    ], CallExpr.all(P, my, mp));
+    
+    const recursor = new InductiveRecExpr(
+        eqDefinition, recursorMotive, new Map([[reflConstructor.name.id, new IdExpr(baseName)]]), proof
     );
 
-    // still haven't figured out why it's called "J"
-    return new Pi(typeBinder, new Universe(0), new Pi(
-        leftBinder, type, new Pi(
-            motiveBinder, motiveType, new Pi(
-                baseCaseBinder, baseCaseType, new Pi(
-                    rightBinder, type, new Pi(proofBinder, proofType, recursor)
-                )
-            )
-        )
-    ));
+    return PiExpr.all([
+        [aName, new UniverseExpr(), true],
+        [xName, A],
+        [motiveName, motiveType],
+        [baseName, baseType],
+        [yName, A],
+        [proofName, eq(x, y)]
+    ], recursor);
 }
 
 export const jName = new Name("J");
-export const jDefinition = buildJTerm();
+export const jDefinition = buildJExpression();
 
 // some equality theorems
 const eq = (type: Expression, left: Expression, right: Expression) =>
     CallExpr.all(new IdExpr(eqDefinition.name), type, left, right);
-const reflExpr = (type: Expression, value: Expression) =>
-    CallExpr.all(new IdExpr(reflConstructor.name), type, value);
+const reflExpr = (value: Expression) =>
+    CallExpr.all(new IdExpr(reflConstructor.name), value);
 
 function buildSymmetryExpression() {
     const AName = new Name("sym_A"), xName = new Name("sym_x");
@@ -123,11 +107,11 @@ function buildSymmetryExpression() {
     ], eq(A, new IdExpr(motiveYName), x));
 
     return PiExpr.all([
-        [AName, new UniverseExpr()],
+        [AName, new UniverseExpr(), true],
         [xName, A],
         [yName, A],
         [pName, eq(A, x, y)]
-    ], CallExpr.all(new IdExpr(jName), A, x, motive, reflExpr(A, x), y, p))
+    ], CallExpr.all(new IdExpr(jName), x, motive, reflExpr(x), y, p))
 }
 
 function buildTransitivityExpression() {
@@ -145,13 +129,13 @@ function buildTransitivityExpression() {
     ], eq(A, x, new IdExpr(motiveZName)));
 
     return PiExpr.all([
-        [AName, new UniverseExpr()],
+        [AName, new UniverseExpr(), true],
         [xName, A],
         [yName, A],
         [zName, A],
         [pName, eq(A, x, y)],
         [qName, eq(A, y, z)]
-    ], CallExpr.all(new IdExpr(jName), A, y, motive, p, z, q));
+    ], CallExpr.all(new IdExpr(jName), y, motive, p, z, q));
 }
 
 export function buildCongruenceExpression() {
@@ -172,13 +156,13 @@ export function buildCongruenceExpression() {
     ], eq(B, fx, new CallExpr(f, new IdExpr(motiveRightName))));
 
     return PiExpr.all([
-        [typeAName, new UniverseExpr()],
-        [typeBName, new UniverseExpr()],
+        [typeAName, new UniverseExpr(), true],
+        [typeBName, new UniverseExpr(), true],
         [functionName, functionType],
         [leftName, A],
         [rightName, A],
         [proofName, eq(A, x, y)]
-    ], CallExpr.all(new IdExpr(jName), A, x, motive, reflExpr(B, fx), y, p));
+    ], CallExpr.all(new IdExpr(jName), x, motive, reflExpr(fx), y, p));
 }
 
 export const symmName = new Name("Eq.symm"), symDefinition = buildSymmetryExpression();

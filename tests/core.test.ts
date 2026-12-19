@@ -1663,8 +1663,6 @@ describe("propositional equality and J", () => {
         const installedJ = scopes.vc.get(jName.id);
         expect(installedJ).toBe(eq.thm.jTerm);
         expect(scopes.tc.get(jName.id)).toBe(eq.thm.jType);
-        const checkedIdentifier = new IdExpr(jName).check(scopes);
-        expect(checkedIdentifier.type(scopes).isDefEq(eq.thm.jType, scopes)).toBe(true);
     });
 
     it("J has a dependent function type", () => {
@@ -1747,8 +1745,12 @@ describe("propositional equality and J", () => {
         expect(scopes.tc.get(transName.id)).toBe(eq.thm.transType);
         expect(eq.thm.symmTerm.type(scopes).isDefEq(eq.thm.symmType, scopes)).toBe(true);
         expect(eq.thm.transTerm.type(scopes).isDefEq(eq.thm.transType, scopes)).toBe(true);
-        expect(new IdExpr(symmName).check(scopes).type(scopes).isDefEq(eq.thm.symmType, scopes)).toBe(true);
-        expect(new IdExpr(transName).check(scopes).type(scopes).isDefEq(eq.thm.transType, scopes)).toBe(true);
+        const symmReferenceType = new IdExpr(symmName).check(scopes).type(scopes).whnf(scopes);
+        const transReferenceType = new IdExpr(transName).check(scopes).type(scopes).whnf(scopes);
+        expect(symmReferenceType).toBeInstanceOf(PiType);
+        expect(transReferenceType).toBeInstanceOf(PiType);
+        expect((symmReferenceType as PiType).implicit).toBe(false);
+        expect((transReferenceType as PiType).implicit).toBe(false);
     });
 
     it("symmetry has the expected type and maps refl to refl", () => {
