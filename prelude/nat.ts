@@ -1,5 +1,5 @@
 import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive.js";
-import { Call, MetaContext, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, ValueContext, Variable } from "../kernel/term.js";
+import { Call, emptyScopes, Name, Pi, PiType, Scopes, Term, TypeClosure, Variable } from "../kernel/term.js";
 import { InductiveRec } from "../inductive/recursor.js";
 
 export const zeroCons: ConstructorDefinition = {name: new Name("zero"), fields: []};
@@ -18,10 +18,10 @@ export const natType = new InductiveTypeValue(natDefinition, [], []);
 function buildAddDefinition(): Term {
     const leftName = new Name("add_n"), n = new Variable(leftName, natType);
     const motiveIndex = new Name("add_motive_n"), motiveArgument = new Name("add_motive_m");
-    const emptyScopes: Scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
+    const es: Scopes = emptyScopes();
     const resultFunctionType = new PiType(
         motiveArgument, natType,
-        new TypeClosure(motiveArgument, natType, () => natType, emptyScopes, natType)
+        new TypeClosure(motiveArgument, natType, () => natType, es, natType)
     );
     const motive = new Pi(motiveIndex, natType, resultFunctionType);
 
@@ -32,7 +32,7 @@ function buildAddDefinition(): Term {
     const ihName = new Name("add_succ_ih"), ihArgument = new Name("add_ih_m"), ihType = new PiType(
         ihArgument,
         natType,
-        new TypeClosure(ihArgument, natType, () => natType, emptyScopes, natType)
+        new TypeClosure(ihArgument, natType, () => natType, es, natType)
     );
     const ih = new Variable(ihName, ihType);
 

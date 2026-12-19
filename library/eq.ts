@@ -1,4 +1,4 @@
-import { applyMany, Call, MetaContext, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { applyMany, Call, emptyScopes, MetaContext, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
 import { InductiveRec } from "../inductive/recursor.js";
 import { eqDefinition, eqType, refl, reflConstructor } from "../prelude/eq.js";
 
@@ -49,10 +49,8 @@ J :
     -> (p : Eq A x y -> P y p) // x = y means that it's true about y too
 */
 function buildJTerm(): Term {
-    const emptyScopes: Scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
-
     const typeBinder = new Name("J_A"), type = new Variable(typeBinder, new Universe(0));
-    const typeScopes = type.addTo(emptyScopes);
+    const typeScopes = type.addTo(emptyScopes());
 
     const leftBinder = new Name("J_x"), left = new Variable(leftBinder, type);
     const leftScopes = left.addTo(typeScopes);
@@ -171,7 +169,7 @@ function buildCongruenceTerm(): Term {
     const typeAName = new Name("congr_A"), typeA = new Variable(typeAName, new Universe(0));
     const typeBName = new Name("congr_B"), typeB = new Variable(typeBName, new Universe(0));
     const functionArgumentName = new Name("congr_function_argument");
-    const baseScopes = typeB.addTo(typeA.addTo({tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()}));
+    const baseScopes = typeB.addTo(typeA.addTo(emptyScopes()));
     const functionType = new PiType(
         functionArgumentName, typeA,
         new TypeClosure(functionArgumentName, typeA, () => typeB, baseScopes, typeB)

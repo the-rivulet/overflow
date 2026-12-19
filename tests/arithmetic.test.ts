@@ -1,26 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { applyMany, Call, MetaContext, Name, Pi, Scopes, TypeContext, ValueContext, Variable } from "../kernel/term.js";
+import { applyMany, Call, emptyScopes, Name, Pi, Variable } from "../kernel/term.js";
 import { Inductive } from "../inductive/inductive.js";
 import { installEq, eqType, refl } from "../prelude/eq.js";
 import { installNat, addName, natType, successor, zero } from "../prelude/nat.js";
 import { addZeroRightName, installNatTheorems } from "../library/nat.js";
 import { congrName, installEqTheorems } from "../library/eq.js";
+import { installAll } from "../kernel/install.js";
 
-const emptyScopes: Scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
-const natInfo = installNat(emptyScopes), eqInfo = installEq(natInfo.scopes);
-const eqTheorems = installEqTheorems(eqInfo.scopes), natTheorems = installNatTheorems(eqTheorems.scopes);
-const scopes = natTheorems.scopes;
+const prelude = installAll(emptyScopes(), {
+    nat: installNat,
+    eq: installEq,
+    eqTheorems: installEqTheorems,
+    natTheorems: installNatTheorems
+});
+const scopes = prelude.scopes;
 
-const one = successor(zero);
-const two = successor(one);
-const three = successor(two);
+const one = successor(zero), two = successor(one), three = successor(two);
 const add = scopes.vc.get(addName.id)!;
 const congr = scopes.vc.get(congrName.id)!;
 const addZeroRight = scopes.vc.get(addZeroRightName.id)!;
 
 describe("natural-number addition", () => {
     it("installs addition as a curried Nat -> Nat -> Nat function", () => {
-        expect(natInfo.addTerm.type(natInfo.scopes).isDefEq(natInfo.addType, natInfo.scopes)).toBe(true);
+        expect(prelude.nat.addTerm.type(scopes).isDefEq(prelude.nat.addType, scopes)).toBe(true);
         expect(applyMany(add, [zero, two]).type(scopes).isDefEq(natType, scopes)).toBe(true);
     });
 
@@ -34,7 +36,7 @@ describe("natural-number addition", () => {
 describe("equality congruence", () => {
     it("installs congruence as an ordinary J-derived function", () => {
         expect(scopes.vc.get(congrName.id)).toBe(congr);
-        expect(eqTheorems.congrTerm.type(scopes).isDefEq(eqTheorems.congrType, scopes)).toBe(true);
+        expect(prelude.eqTheorems.congrTerm.type(scopes).isDefEq(prelude.eqTheorems.congrType, scopes)).toBe(true);
     });
 
     it("maps reflexivity through successor", () => {

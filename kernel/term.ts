@@ -190,6 +190,7 @@ interface MetaSnapshot {
 
 /** all scopes combined into one! the ultimate scope! */
 export interface Scopes { tc: TypeContext; vc: ValueContext; mc: MetaContext; }
+export const emptyScopes: () => Scopes = () => ({tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()})
 
 /** metavariables, probably the part of this that I've rewritten the most times. they're complicated!
 metavariables hold the `Environment` in which they were defined, because they can only reference
