@@ -638,3 +638,7 @@ export class Call extends Term {
         return right instanceof Call && this.func.unify(right.func, scopes) && this.arg.unify(right.arg, scopes);
     }
 }
+
+export function applyMany(functionTerm: Term, args: Term[]) {
+    return args.reduce((result, argument) => new Call(result, argument), functionTerm);
+}

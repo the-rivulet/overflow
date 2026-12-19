@@ -1,7 +1,7 @@
 import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
 import { InductiveRec, InductiveRecExpr } from "../inductive/recursor.js";
 import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
-import { Call, ClosedPi, ClosedPiType, Closure, MetaContext, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { applyMany, Call, ClosedPi, ClosedPiType, Closure, MetaContext, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
 import { installBinaryTree, treeDefinition, treeLeafCons, treeNodeCons } from "../prelude/binaryTree.js";
 import { boolDefinition, falseCons, installBool, trueCons } from "../prelude/bool.js";
 import { installNat, natDefinition, natType, succCons, successor, zero, zeroCons } from "../prelude/nat.js";
@@ -9,7 +9,7 @@ import { headCons, nilCons, vecDefinition } from "../prelude/vec.js";
 import { installList, listCons, listConsCons, listDefinition, listNil, listNilCons, listType } from "../prelude/list.js";
 import { installOption, noneCons, optionDefinition, optionType, someCons } from "../prelude/option.js";
 import { installPair, pair, pairCons, pairDefinition, pairType } from "../prelude/pair.js";
-import { eqDefinition, eqType, installEq, jName, refl, reflConstructor } from "../prelude/eq.js";
+import { eqDefinition, eqType, installEq, jName, refl, reflConstructor, symmName, transName } from "../prelude/eq.js";
 import { describe, expect, it } from "vitest";
 
 const scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
@@ -1630,9 +1630,6 @@ test("combined lifting adds one recursive IH for a two-parameter recursive conta
         liftedCons.fields[5]!.binder.name.includes("ih");
 });
 
-function applyMany(functionTerm: Term, arguments_: Term[]) {
-    return arguments_.reduce((result, argument) => new Call(result, argument), functionTerm);
-}
 describe("propositional equality and J", () => {
     const emptyScopes: Scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
     const natInfo = installNat(emptyScopes);
@@ -1679,7 +1676,7 @@ describe("propositional equality and J", () => {
         const motiveY = new Variable(motiveYName, natType);
         const motiveProofName = new Name("J_constant_motive_proof");
         const motive = new Pi(motiveYName, natType, new Pi(
-                motiveProofName, eqType(natType, zero, motiveY), natType
+            motiveProofName, eqType(natType, zero, motiveY), natType
         ));
         const proof = refl(natType, zero);
         const application = applyMany(equalityInfo.jTerm, [natType, zero, motive, zero, zero, proof]);
@@ -1741,5 +1738,76 @@ describe("propositional equality and J", () => {
             eqType(eqType(natType, zero, right), proof, proof), proofScopes
         )).toBe(true);
         expect(application.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
+    });
+    it("installs symmetry and transitivity correctly", () => {
+        expect(scopes.vc.get(symmName.id)).toBe(equalityInfo.symTerm);
+        expect(scopes.tc.get(symmName.id)).toBe(equalityInfo.symType);
+        expect(scopes.vc.get(transName.id)).toBe(equalityInfo.transTerm);
+        expect(scopes.tc.get(transName.id)).toBe(equalityInfo.transType);
+        expect(equalityInfo.symTerm.type(scopes).isDefEq(equalityInfo.symType, scopes)).toBe(true);
+        expect(equalityInfo.transTerm.type(scopes).isDefEq(equalityInfo.transType, scopes)).toBe(true);
+        expect(new IdExpr(symmName).check(scopes).type(scopes).isDefEq(equalityInfo.symType, scopes)).toBe(true);
+        expect(new IdExpr(transName).check(scopes).type(scopes).isDefEq(equalityInfo.transType, scopes)).toBe(true);
+    });
+
+    it("symmetry has the expected type and maps refl to refl", () => {
+        const proof = refl(natType, zero);
+        const result = applyMany(equalityInfo.symTerm, [natType, zero, zero, proof]);
+
+        expect(result.type(scopes).isDefEq(eqType(natType, zero, zero), scopes)).toBe(true);
+        expect(result.whnf(scopes).isDefEq(proof, scopes)).toBe(true);
+    });
+
+    it("symmetry remains stuck on a neutral equality proof", () => {
+        const rightName = new Name("sym_neutral_right");
+        const right = new Variable(rightName, natType);
+        const rightScopes = right.addTo(scopes);
+        const proofName = new Name("sym_neutral_proof");
+        const proof = new Variable(proofName, eqType(natType, zero, right));
+        const proofScopes = proof.addTo(rightScopes);
+        const result = applyMany(equalityInfo.symTerm, [natType, zero, right, proof]);
+
+        expect(result.type(proofScopes).isDefEq(eqType(natType, right, zero), proofScopes)).toBe(true);
+        expect(result.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
+    });
+
+    it("transitivity has the expected type and maps two refl proofs to refl", () => {
+        const firstProof = refl(natType, zero);
+        const secondProof = refl(natType, zero);
+        const result = applyMany(equalityInfo.transTerm, [
+            natType, zero, zero, zero, firstProof, secondProof
+        ]);
+
+        expect(result.type(scopes).isDefEq(eqType(natType, zero, zero), scopes)).toBe(true);
+        expect(result.whnf(scopes).isDefEq(firstProof, scopes)).toBe(true);
+    });
+
+    it("transitivity remains stuck when the second equality proof is neutral", () => {
+        const rightName = new Name("trans_neutral_right");
+        const right = new Variable(rightName, natType), rightScopes = right.addTo(scopes);
+        const firstProof = refl(natType, zero);
+        const proofName = new Name("trans_neutral_proof");
+        const secondProof = new Variable(proofName, eqType(natType, zero, right));
+        const proofScopes = secondProof.addTo(rightScopes);
+        const result = applyMany(equalityInfo.transTerm, [
+            natType, zero, zero, right, firstProof, secondProof
+        ]);
+
+        expect(result.type(proofScopes).isDefEq(eqType(natType, zero, right), proofScopes)).toBe(true);
+        expect(result.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
+    });
+
+    it("transitivity returns its first proof when the second proof is reflexivity", () => {
+        const middleName = new Name("trans_refl_middle");
+        const middle = new Variable(middleName, natType), middleScopes = middle.addTo(scopes);
+        const firstProofName = new Name("trans_refl_first_proof");
+        const firstProof = new Variable(firstProofName, eqType(natType, zero, middle));
+        const firstProofScopes = firstProof.addTo(middleScopes);
+        const secondProof = refl(natType, middle);
+        const result = applyMany(equalityInfo.transTerm, [
+            natType, zero, middle, middle, firstProof, secondProof
+        ]);
+        expect(result.type(firstProofScopes).isDefEq(eqType(natType, zero, middle), firstProofScopes)).toBe(true);
+        expect(result.whnf(firstProofScopes).isDefEq(firstProof, firstProofScopes)).toBe(true);
     });
 });

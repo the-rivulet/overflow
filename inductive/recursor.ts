@@ -240,7 +240,8 @@ export class InductiveRec extends Term {
         }
         this.checkMotive(scopes);
         this.checkCases(scopes);
-        const motive = this.motive.evaluateIn(scopes), variable = this.variable.evaluateIn(scopes);
+        const motive = this.motive.evaluateIn(scopes);
+        const variable = this.variable.evaluateIn(scopes);
         const resultType = applyInductiveMotive(motive, inType.indices, variable).evaluateIn(scopes);
         if(!(resultType.type(scopes).whnf(scopes) instanceof Universe)) {
             throw new Error(`Eliminator result for ${this.definition.name.name} is not a type`);
@@ -251,22 +252,25 @@ export class InductiveRec extends Term {
     override evaluate(vc: ValueContext) {
         const parameters = this.parameters.map(parameter => parameter.evaluate(vc));
         const motive = this.motive.evaluate(vc);
+        const cases = new Map([...this.cases].map(([id, branch]) => [id, branch.evaluate(vc)]));
         const variable = this.variable instanceof Variable
             ? this.variable.evaluate(vc)
             : this.variable;
+        const casesUnchanged = [...cases].every(([id, branch]) => branch === this.cases.get(id));
         if(parameters.every((x, i) => x == this.parameters[i]) &&
-            motive == this.motive && variable == this.variable) return this;
-        return new InductiveRec(this.definition, parameters, motive, this.cases, variable);
+            motive == this.motive && variable == this.variable && casesUnchanged) return this;
+        return new InductiveRec(this.definition, parameters, motive, cases, variable);
     }
     override evaluateIn(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
         const motive = this.motive.evaluateIn(scopes);
+        const cases = new Map([...this.cases].map(([id, branch]) => [id, branch.evaluateIn(scopes)]));
         const variable = this.variable instanceof Variable
             ? this.variable.evaluateIn(scopes)
             : this.variable;
-        if(parameters.every((x, i) => x == this.parameters[i]) &&
-            motive == this.motive && variable == this.variable) return this;
-        return new InductiveRec(this.definition, parameters, motive, this.cases, variable);
+        const casesUnchanged = [...cases].every(([id, branch]) => branch === this.cases.get(id));
+        if(parameters.every((x, i) => x == this.parameters[i]) && motive == this.motive && variable == this.variable && casesUnchanged) return this;
+        return new InductiveRec(this.definition, parameters, motive, cases, variable);
     }
     override whnf(scopes: Scopes) {
         const variable = this.variable.whnf(scopes);
