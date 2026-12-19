@@ -9,7 +9,8 @@ import { headCons, nilCons, vecDefinition } from "../prelude/vec.js";
 import { installList, listCons, listConsCons, listDefinition, listNil, listNilCons, listType } from "../prelude/list.js";
 import { installOption, noneCons, optionDefinition, optionType, someCons } from "../prelude/option.js";
 import { installPair, pair, pairCons, pairDefinition, pairType } from "../prelude/pair.js";
-import { eqDefinition, eqType, installEq, jName, refl, reflConstructor, symmName, transName } from "../prelude/eq.js";
+import { eqDefinition, eqType, installEq, refl, reflConstructor } from "../prelude/eq.js";
+import { installEqTheorems, jName, symmName, transName } from "../library/eq.js";
 import { describe, expect, it } from "vitest";
 
 const scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
@@ -1632,9 +1633,9 @@ test("combined lifting adds one recursive IH for a two-parameter recursive conta
 
 describe("propositional equality and J", () => {
     const emptyScopes: Scopes = {tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()};
-    const natInfo = installNat(emptyScopes);
-    const equalityInfo = installEq(natInfo.scopes);
-    const scopes = equalityInfo.scopes;
+    const eqInfo = installEq(installNat(emptyScopes).scopes);
+    const eqTheorems = {...eqInfo, ...installEqTheorems(eqInfo.scopes)};
+    const scopes = eqTheorems.scopes;
 
     it("defines equality with the left endpoint as a parameter and the right endpoint as an index", () => {
         expect(eqDefinition.parameters).toHaveLength(2);
@@ -1648,7 +1649,7 @@ describe("propositional equality and J", () => {
     });
 
     it("installs refl with the expected constructor type", () => {
-        const reflFunction = equalityInfo.constructorTerms.get(reflConstructor.name.id)!;
+        const reflFunction = eqTheorems.constructorTerms.get(reflConstructor.name.id)!;
         const appliedRefl = new Call(new Call(reflFunction, natType), zero);
         expect(appliedRefl.type(scopes).isDefEq(eqType(natType, zero, zero), scopes)).toBe(true);
     });
@@ -1660,15 +1661,15 @@ describe("propositional equality and J", () => {
 
     it("installs J as an ordinary term in the supplied scope", () => {
         const installedJ = scopes.vc.get(jName.id);
-        expect(installedJ).toBe(equalityInfo.jTerm);
-        expect(scopes.tc.get(jName.id)).toBe(equalityInfo.jType);
+        expect(installedJ).toBe(eqTheorems.jTerm);
+        expect(scopes.tc.get(jName.id)).toBe(eqTheorems.jType);
         const checkedIdentifier = new IdExpr(jName).check(scopes);
-        expect(checkedIdentifier.type(scopes).isDefEq(equalityInfo.jType, scopes)).toBe(true);
+        expect(checkedIdentifier.type(scopes).isDefEq(eqTheorems.jType, scopes)).toBe(true);
     });
 
     it("J has a dependent function type", () => {
-        expect(equalityInfo.jType.toString()).toContain("J_A");
-        expect(equalityInfo.jTerm.type(scopes).isDefEq(equalityInfo.jType, scopes)).toBe(true);
+        expect(eqTheorems.jType.toString()).toContain("J_A");
+        expect(eqTheorems.jTerm.type(scopes).isDefEq(eqTheorems.jType, scopes)).toBe(true);
     });
 
     it("J computes to its base case on reflexivity", () => {
@@ -1679,7 +1680,7 @@ describe("propositional equality and J", () => {
             motiveProofName, eqType(natType, zero, motiveY), natType
         ));
         const proof = refl(natType, zero);
-        const application = applyMany(equalityInfo.jTerm, [natType, zero, motive, zero, zero, proof]);
+        const application = applyMany(eqTheorems.jTerm, [natType, zero, motive, zero, zero, proof]);
         expect(application.type(scopes).isDefEq(natType, scopes)).toBe(true);
         expect(application.whnf(scopes).isDefEq(zero, scopes)).toBe(true);
     });
@@ -1700,7 +1701,7 @@ describe("propositional equality and J", () => {
         const baseProof = refl(natType, zero);
         const baseCase = refl(baseEqualityType, baseProof);
         const result = applyMany(
-            equalityInfo.jTerm,
+            eqTheorems.jTerm,
             [natType, zero, motive, baseCase, zero, baseProof]
         );
         const expectedType = eqType(baseEqualityType, baseProof, baseProof);
@@ -1731,7 +1732,7 @@ describe("propositional equality and J", () => {
         const baseProof = refl(natType, zero);
         const baseCase = refl(baseEqualityType, baseProof);
         const application = applyMany(
-            equalityInfo.jTerm,
+            eqTheorems.jTerm,
             [natType, zero, motive, baseCase, right, proof]
         );
         expect(application.type(proofScopes).isDefEq(
@@ -1740,19 +1741,19 @@ describe("propositional equality and J", () => {
         expect(application.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
     });
     it("installs symmetry and transitivity correctly", () => {
-        expect(scopes.vc.get(symmName.id)).toBe(equalityInfo.symTerm);
-        expect(scopes.tc.get(symmName.id)).toBe(equalityInfo.symType);
-        expect(scopes.vc.get(transName.id)).toBe(equalityInfo.transTerm);
-        expect(scopes.tc.get(transName.id)).toBe(equalityInfo.transType);
-        expect(equalityInfo.symTerm.type(scopes).isDefEq(equalityInfo.symType, scopes)).toBe(true);
-        expect(equalityInfo.transTerm.type(scopes).isDefEq(equalityInfo.transType, scopes)).toBe(true);
-        expect(new IdExpr(symmName).check(scopes).type(scopes).isDefEq(equalityInfo.symType, scopes)).toBe(true);
-        expect(new IdExpr(transName).check(scopes).type(scopes).isDefEq(equalityInfo.transType, scopes)).toBe(true);
+        expect(scopes.vc.get(symmName.id)).toBe(eqTheorems.symmTerm);
+        expect(scopes.tc.get(symmName.id)).toBe(eqTheorems.symmType);
+        expect(scopes.vc.get(transName.id)).toBe(eqTheorems.transTerm);
+        expect(scopes.tc.get(transName.id)).toBe(eqTheorems.transType);
+        expect(eqTheorems.symmTerm.type(scopes).isDefEq(eqTheorems.symmType, scopes)).toBe(true);
+        expect(eqTheorems.transTerm.type(scopes).isDefEq(eqTheorems.transType, scopes)).toBe(true);
+        expect(new IdExpr(symmName).check(scopes).type(scopes).isDefEq(eqTheorems.symmType, scopes)).toBe(true);
+        expect(new IdExpr(transName).check(scopes).type(scopes).isDefEq(eqTheorems.transType, scopes)).toBe(true);
     });
 
     it("symmetry has the expected type and maps refl to refl", () => {
         const proof = refl(natType, zero);
-        const result = applyMany(equalityInfo.symTerm, [natType, zero, zero, proof]);
+        const result = applyMany(eqTheorems.symmTerm, [natType, zero, zero, proof]);
 
         expect(result.type(scopes).isDefEq(eqType(natType, zero, zero), scopes)).toBe(true);
         expect(result.whnf(scopes).isDefEq(proof, scopes)).toBe(true);
@@ -1765,7 +1766,7 @@ describe("propositional equality and J", () => {
         const proofName = new Name("sym_neutral_proof");
         const proof = new Variable(proofName, eqType(natType, zero, right));
         const proofScopes = proof.addTo(rightScopes);
-        const result = applyMany(equalityInfo.symTerm, [natType, zero, right, proof]);
+        const result = applyMany(eqTheorems.symmTerm, [natType, zero, right, proof]);
 
         expect(result.type(proofScopes).isDefEq(eqType(natType, right, zero), proofScopes)).toBe(true);
         expect(result.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
@@ -1774,7 +1775,7 @@ describe("propositional equality and J", () => {
     it("transitivity has the expected type and maps two refl proofs to refl", () => {
         const firstProof = refl(natType, zero);
         const secondProof = refl(natType, zero);
-        const result = applyMany(equalityInfo.transTerm, [
+        const result = applyMany(eqTheorems.transTerm, [
             natType, zero, zero, zero, firstProof, secondProof
         ]);
 
@@ -1789,7 +1790,7 @@ describe("propositional equality and J", () => {
         const proofName = new Name("trans_neutral_proof");
         const secondProof = new Variable(proofName, eqType(natType, zero, right));
         const proofScopes = secondProof.addTo(rightScopes);
-        const result = applyMany(equalityInfo.transTerm, [
+        const result = applyMany(eqTheorems.transTerm, [
             natType, zero, zero, right, firstProof, secondProof
         ]);
 
@@ -1804,7 +1805,7 @@ describe("propositional equality and J", () => {
         const firstProof = new Variable(firstProofName, eqType(natType, zero, middle));
         const firstProofScopes = firstProof.addTo(middleScopes);
         const secondProof = refl(natType, middle);
-        const result = applyMany(equalityInfo.transTerm, [
+        const result = applyMany(eqTheorems.transTerm, [
             natType, zero, middle, middle, firstProof, secondProof
         ]);
         expect(result.type(firstProofScopes).isDefEq(eqType(natType, zero, middle), firstProofScopes)).toBe(true);
