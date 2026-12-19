@@ -1,4 +1,4 @@
-import { ConstructorDefinition, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { Name, Scopes, Universe } from "../kernel/term.js";
 import { natType, successor, zero } from "./nat.js";
 
@@ -16,7 +16,7 @@ export const headCons: ConstructorDefinition = {
     fields: [
         {binder: vecConsLengthName, type: _ => natType},
         {binder: new Name("head"), type: innerScopes => scopedValue(innerScopes, vecParameterName)},
-        {binder: new Name("tail"), type: innerScopes => new InductiveTypeValue(
+        {binder: new Name("tail"), type: innerScopes => new InductiveClass(
             vecDefinition,
             [scopedValue(innerScopes, vecParameterName)],
             [scopedValue(innerScopes, vecConsLengthName)]

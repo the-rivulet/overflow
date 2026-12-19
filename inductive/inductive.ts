@@ -96,7 +96,7 @@ function buildPiTypeTelescope(
 }
 
 /** an inductive type, like `Vec A n` or `Bool` */
-export class InductiveTypeValue extends Term {
+export class InductiveClass extends Term {
     dependencies: ReadonlySet<symbol>;
     freeVariables: ReadonlySet<symbol>;
     constructor(
@@ -123,7 +123,7 @@ export class InductiveTypeValue extends Term {
         return parameters.every((term, i) => term == this.parameters[i]) &&
             indices.every((term, i) => term == this.indices[i])
             ? this
-            : new InductiveTypeValue(this.definition, parameters, indices);
+            : new InductiveClass(this.definition, parameters, indices);
     }
     override evaluateIn(scopes: Scopes) {
         const parameters = this.parameters.map(parameter => parameter.evaluateIn(scopes));
@@ -131,18 +131,18 @@ export class InductiveTypeValue extends Term {
         return parameters.every((term, i) => term == this.parameters[i]) &&
             indices.every((term, i) => term == this.indices[i])
             ? this
-            : new InductiveTypeValue(this.definition, parameters, indices);
+            : new InductiveClass(this.definition, parameters, indices);
     }
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(left != this || right != other) return left.isDefEq(right, scopes);
-        return right instanceof InductiveTypeValue &&
+        return right instanceof InductiveClass &&
             this.definition == right.definition &&
             termsAreDefEq(this.parameters, right.parameters, scopes) &&
             termsAreDefEq(this.indices, right.indices, scopes);
     }
     override unifyInner(right: Term, scopes: Scopes) {
-        return right instanceof InductiveTypeValue &&
+        return right instanceof InductiveClass &&
             this.definition == right.definition &&
             unifyTermArrays(this.parameters, right.parameters, scopes) &&
             unifyTermArrays(this.indices, right.indices, scopes);
@@ -153,7 +153,7 @@ export class InductiveTypeValue extends Term {
         return parameters.every((term, i) => term == this.parameters[i]) &&
             indices.every((term, i) => term == this.indices[i])
             ? this
-            : new InductiveTypeValue(this.definition, parameters, indices);
+            : new InductiveClass(this.definition, parameters, indices);
     }
 }
 
@@ -187,7 +187,7 @@ export class Inductive extends Term {
             : this.constructorDefinition.name.name;
     }
     type(scopes: Scopes) {
-        return new InductiveTypeValue(
+        return new InductiveClass(
             this.definition,
             this.parameters.map(parameter => parameter.evaluateIn(scopes)),
             this.resultIndices.map(index => index.evaluateIn(scopes))
@@ -252,15 +252,15 @@ export interface NestedParameterOccurrence {
 }
 export type OccurrencePlan =
     // "recursive": it directly refers to itself (Obj -> Obj)
-    | { kind: "recursive"; familyType: InductiveTypeValue }
+    | { kind: "recursive"; familyType: InductiveClass }
     // "parameter": it refers to one of its parameters (T -> Obj<T>)
     | { kind: "parameter"; parameterIndex: number }
     // "lifting-self": kind of like a "recursive" inside a "nested"
-    | { kind: "lifting-self"; familyType: InductiveTypeValue }
+    | { kind: "lifting-self"; familyType: InductiveClass }
     // "nested": it indirectly refers to itself (OtherThing<Obj> -> Obj)
     | {
         kind: "nested";
-        familyType: InductiveTypeValue;
+        familyType: InductiveClass;
         /** every parameter position containing an occurrence */
         parameters: NestedParameterOccurrence[];
         lifting: ParameterLiftingDerivation;
@@ -410,7 +410,7 @@ export class InductiveDefinition {
                 }
                 return {kind: "parameter", parameterIndex: target.parameterIndex};
             }
-            if(reduced instanceof InductiveTypeValue) {
+            if(reduced instanceof InductiveClass) {
                 if(reduced.definition == target.definition) {
                     if(!positivity) {
                         throw new Error(`Positivity was violated in ${target.definition.name.name}.${constructor.name.name} (${path}, field ${field.binder.name}; recursive occurrence in a negative position)`);
@@ -633,7 +633,7 @@ export class InductiveDefinition {
                                 scopedValue(fieldScopes, predicateParameters.get(parameterIndex)!)
                             );
                             const fieldValue = scopedValue(fieldScopes, sourceField.binder);
-                            return new InductiveTypeValue(
+                            return new InductiveClass(
                                 liftedDefinition,
                                 [...originalParameters, ...predicates],
                                 [fieldValue]
@@ -677,7 +677,7 @@ export class InductiveDefinition {
             binder: liftedIndexBinder,
             type: indexScopes => {
                 const originalParameters = this.parameters.map(parameter => scopedValue(indexScopes, parameter.binder));
-                return new InductiveTypeValue(this, originalParameters, []);
+                return new InductiveClass(this, originalParameters, []);
             }
         };
         liftedDefinition = new InductiveDefinition(
@@ -732,7 +732,7 @@ export class InductiveDefinition {
                     }
                     return predicate;
                 });
-                return new InductiveTypeValue(
+                return new InductiveClass(
                     plan.lifting.liftedDefinition,
                     [...plan.familyType.parameters, ...predicateArguments],
                     [value]
@@ -870,7 +870,7 @@ export class InductiveDefinition {
         return buildPiTelescope(entries, scopes, (args) => {
             const parameterValues = args.slice(0, this.parameters.length);
             const indexValues = args.slice(this.parameters.length);
-            return new InductiveTypeValue(this, parameterValues, indexValues);
+            return new InductiveClass(this, parameterValues, indexValues);
         });
     }
     private checkedResultIndices(

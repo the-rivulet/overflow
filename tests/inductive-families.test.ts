@@ -1,4 +1,4 @@
-import { Inductive, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive.js";
+import { Inductive, InductiveDefinition, InductiveClass } from "../inductive/inductive.js";
 import { CallExpr, IdExpr } from "../kernel/expression.js";
 import { emptyScopes, Name, Universe } from "../kernel/term.js";
 import { falseCons, installBool, trueCons } from "../prelude/bool.js";
@@ -15,7 +15,7 @@ const boolInfo = installBool(scopes);
 const _false = new IdExpr(falseCons.name).check(boolInfo.scopes);
 const alsoFalse = new IdExpr(falseCons.name).check(boolInfo.scopes);
 const _true = new IdExpr(trueCons.name).check(boolInfo.scopes);
-test("constructing a basic inductive type works", () => (_false.type(boolInfo.scopes) instanceof InductiveTypeValue));
+test("constructing a basic inductive type works", () => (_false.type(boolInfo.scopes) instanceof InductiveClass));
 testDefEq("identical objects are definitionally equal", () => [_false, alsoFalse, boolInfo.scopes, true] as const);
 testDefEq("different objects are not definitionally equal", () => [_false, _true, boolInfo.scopes, false] as const);
 
@@ -37,7 +37,7 @@ test("generated successor constructor rejects Bool", () => {
         return true;
     }
 });
-test("constructing 1 works", () => (successor(zero).type(natInfo.scopes) instanceof InductiveTypeValue));
+test("constructing 1 works", () => (successor(zero).type(natInfo.scopes) instanceof InductiveClass));
 testDefEq("1 = 1 definitionally", () => [successor(zero), successor(zero), natInfo.scopes, true] as const);
 testDefEq("1 =/= 0 definitionally", () => [successor(zero), zero, natInfo.scopes, false] as const);
 
@@ -53,7 +53,7 @@ const someNatTerm = new CallExpr(
 ).check(optionScopes);
 test("non-indexed inductive type family can be constructed", () => {
     const family = new CallExpr(new IdExpr(optionDefinition.name), new IdExpr(natDefinition.name)).check(optionScopes).whnf(optionScopes);
-    return family instanceof InductiveTypeValue &&
+    return family instanceof InductiveClass &&
         family.definition == optionDefinition &&
         family.parameters[0]!.isDefEq(natInfo.familyTerm, optionScopes) &&
         family.indices.length == 0;
@@ -88,7 +88,7 @@ const vecConsExpr = new CallExpr(
     vecNilExpr
 );
 const vecConsTerm = vecConsExpr.check(vecScopes);
-const expectedVecLengthOne = new InductiveTypeValue(
+const expectedVecLengthOne = new InductiveClass(
     vecDefinition,
     [natType],
     [successor(zero)]
@@ -98,7 +98,7 @@ test("indexed inductive family installs its parameterized indexed type", () => {
         new CallExpr(new IdExpr(vecName), new IdExpr(natDefinition.name)),
         new IdExpr(zeroCons.name)
     ).check(vecScopes).whnf(vecScopes);
-    return family instanceof InductiveTypeValue &&
+    return family instanceof InductiveClass &&
         family.definition == vecDefinition &&
         family.parameters[0]!.isDefEq(natType, vecScopes) &&
         family.indices[0]!.isDefEq(zero, vecScopes);

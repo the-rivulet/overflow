@@ -1,4 +1,4 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { Name, Scopes, Term, Universe } from "../kernel/term.js";
 
 const optionElementParameter = new Name("A");
@@ -17,8 +17,8 @@ export const optionDefinition = new InductiveDefinition(
 export const installOption = (scopes: Scopes) => optionDefinition.install(scopes);
 
 /** this and the below functions assume that the inputs are already well-typed */
-export function optionType(elementType: Term): InductiveTypeValue {
-    return new InductiveTypeValue(optionDefinition, [elementType], []);
+export function optionType(elementType: Term): InductiveClass {
+    return new InductiveClass(optionDefinition, [elementType], []);
 }
 export function none(elementType: Term): Inductive {
     return new Inductive(optionDefinition, noneCons, [elementType], [], []);

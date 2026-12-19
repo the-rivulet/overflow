@@ -1,6 +1,6 @@
 import { Expression } from "../kernel/expression.js";
 import { Call, Name, Pi, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
-import { applyInductiveMotive, buildPiTelescope, Inductive, InductiveDefinition, InductiveTypeValue, OccurrencePlan, ParameterLiftingDerivation, RecursiveOccurrenceInfo, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
+import { applyInductiveMotive, buildPiTelescope, Inductive, InductiveDefinition, InductiveClass, OccurrencePlan, ParameterLiftingDerivation, RecursiveOccurrenceInfo, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
 
 function buildParameterLiftingCases(
     lifting: ParameterLiftingDerivation,
@@ -129,11 +129,11 @@ function buildOccurrenceHypothesis(
                 return predicate;
             });
             const valuesBinder = new Name(`${plan.familyType.definition.name.name}_values`);
-            const sourceFamilyType = new InductiveTypeValue(
+            const sourceFamilyType = new InductiveClass(
                 plan.familyType.definition, plan.familyType.parameters, []
             );
             const valuesVariable = new Variable(valuesBinder, sourceFamilyType);
-            const liftedResultType = new InductiveTypeValue(
+            const liftedResultType = new InductiveClass(
                 plan.lifting.liftedDefinition,
                 [...plan.familyType.parameters, ...predicateArguments],
                 [valuesVariable]
@@ -210,7 +210,7 @@ export class InductiveRec extends Term {
             indexVariables.push(variable);
             currentScopes = variable.addTo(currentScopes);
         }
-        const familyType = new InductiveTypeValue(this.definition, this.parameters, indexVariables);
+        const familyType = new InductiveClass(this.definition, this.parameters, indexVariables);
         const value = new Variable(new Name(`_${this.definition.name.name}`), familyType);
         const valueScopes = value.addTo(currentScopes);
         const result = applyInductiveMotive(this.motive, indexVariables, value);
@@ -232,7 +232,7 @@ export class InductiveRec extends Term {
     /** this runs a few checks as well (couldn't find a better place to put it) */
     type(scopes: Scopes) {
         const inType = this.variable.type(scopes).whnf(scopes);
-        if(!(inType instanceof InductiveTypeValue) || inType.definition != this.definition) {
+        if(!(inType instanceof InductiveClass) || inType.definition != this.definition) {
             throw new Error(`Cannot eliminate ${this.variable.toString()} as ${this.definition.name.name}`);
         }
         if(!termsAreDefEq(inType.parameters, this.parameters, scopes)) {
@@ -371,7 +371,7 @@ export class InductiveRecExpr extends Expression {
             }
             const variable = this.variable.check(scopes);
             const vtype = variable.type(scopes).whnf(scopes);
-            if(!(vtype instanceof InductiveTypeValue) ||
+            if(!(vtype instanceof InductiveClass) ||
                 vtype.definition != this.definition) {
                 throw new Error(`Cannot eliminate ${variable.toString()} as ${this.definition.name.name}`);
             }

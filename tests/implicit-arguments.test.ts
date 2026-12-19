@@ -1,4 +1,4 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { CallExpr, IdExpr } from "../kernel/expression.js";
 import { Call, emptyScopes, Name, Pi, PiType, Scopes, Universe, Variable } from "../kernel/term.js";
 import { installBool } from "../prelude/bool.js";
@@ -30,7 +30,7 @@ const implicitOptionDefinition = new InductiveDefinition(
 );
 const implicitOptionInfo = implicitOptionDefinition.install(optionScopes);
 const implicitOptionScopes = implicitOptionInfo.scopes;
-const implicitOptionNatType = new InductiveTypeValue(implicitOptionDefinition, [natType], []);
+const implicitOptionNatType = new InductiveClass(implicitOptionDefinition, [natType], []);
 const inferredImplicitNone = new IdExpr(implicitNoneCons.name).verify(implicitOptionScopes, implicitOptionNatType);
 const inferredImplicitSome = new CallExpr(
     new IdExpr(implicitSomeCons.name),

@@ -1,4 +1,4 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { Name, Scopes, Term, Universe } from "../kernel/term.js";
 
 const pairFirstParameter = new Name("A");
@@ -22,8 +22,8 @@ export const pairDefinition = new InductiveDefinition(
 );
 export const installPair = (scopes: Scopes) => pairDefinition.install(scopes);
 
-export function pairType(firstType: Term, secondType: Term): InductiveTypeValue {
-    return new InductiveTypeValue(pairDefinition, [firstType, secondType], []);
+export function pairType(firstType: Term, secondType: Term): InductiveClass {
+    return new InductiveClass(pairDefinition, [firstType, secondType], []);
 }
 export function pair(firstType: Term, secondType: Term, first: Term, second: Term) {
     return new Inductive(pairDefinition, pairCons, [firstType, secondType], [first, second], []);

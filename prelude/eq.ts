@@ -1,4 +1,4 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { Name, Scopes, Term, Universe } from "../kernel/term.js";
 
 const eqTypeParameter = new Name("A");
@@ -22,7 +22,7 @@ export const eqDefinition = new InductiveDefinition(
 
 /** this and the below assume that all arguments are appropriately typed */
 export function eqType(type: Term, left: Term, right: Term) {
-    return new InductiveTypeValue(eqDefinition, [type, left], [right]);
+    return new InductiveClass(eqDefinition, [type, left], [right]);
 }
 export function refl(type: Term, value: Term): Inductive {
     return new Inductive(eqDefinition, reflConstructor, [type, value], [], [value]);

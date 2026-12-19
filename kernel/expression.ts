@@ -1,4 +1,3 @@
-import { urlToHttpOptions } from "node:url";
 import { Call, ClosedPiType, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
 
 /** expressions, one of the fundamental parts of the language. this is the part that is directly written. */

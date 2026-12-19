@@ -1,4 +1,4 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { InductiveRec } from "../inductive/recursor.js";
 import { Call, emptyScopes, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "../kernel/term.js";
 import { installBinaryTree, treeDefinition } from "../prelude/binaryTree.js";
@@ -40,7 +40,7 @@ negativeDefinition = new InductiveDefinition(
             binder: new Name("handler"),
             type: fieldScopes => constantPiTypeForPositivity(
                 new Name("negativeInput"),
-                new InductiveTypeValue(negativeDefinition, [], []),
+                new InductiveClass(negativeDefinition, [], []),
                 natType,
                 fieldScopes
             )
@@ -62,9 +62,9 @@ nestedPositiveDefinition = new InductiveDefinition(
         name: new Name("nestedPositive"),
         fields: [{
             binder: new Name("nested"),
-            type: _ => new InductiveTypeValue(
+            type: _ => new InductiveClass(
                 optionDefinition,
-                [new InductiveTypeValue(nestedPositiveDefinition, [], [])],
+                [new InductiveClass(nestedPositiveDefinition, [], [])],
                 []
             )
         }]
@@ -81,7 +81,7 @@ nonUniformDefinition = new InductiveDefinition(
         name: new Name("nonUniform"),
         fields: [{
             binder: new Name("recursive"),
-            type: _ => new InductiveTypeValue(nonUniformDefinition, [natType], [])
+            type: _ => new InductiveClass(nonUniformDefinition, [natType], [])
         }]
     }]
 );
@@ -134,9 +134,9 @@ function buildNestedRoseFixture() {
         name: new Name("roseNode"),
         fields: [
             {binder: new Name("roseNodeLabel"), type: fieldScopes => scopedValue(fieldScopes, roseParameter)},
-            {binder: new Name("roseNodeChildren"), type: fieldScopes => new InductiveTypeValue(
+            {binder: new Name("roseNodeChildren"), type: fieldScopes => new InductiveClass(
                 listDefinition,
-                [new InductiveTypeValue(
+                [new InductiveClass(
                     roseDefinition,
                     [scopedValue(fieldScopes, roseParameter)],
                     []
@@ -154,7 +154,7 @@ function buildNestedRoseFixture() {
     );
     // vvv this install will only work if nested positivity checking works
     const roseInfo = roseDefinition.install(preludeListInfo.scopes);
-    const roseType = new InductiveTypeValue(roseDefinition, [natType], []);
+    const roseType = new InductiveClass(roseDefinition, [natType], []);
     const listRoseType = listType(roseType);
     // build some values
     const makeList = (items: Term[]) => {
@@ -216,7 +216,7 @@ function buildNestedRoseFixture() {
     const valuesName = new Name("allRoseValues");
     const valuesVariable = new Variable(valuesName, listRoseType);
     const evidenceName = new Name("allRoseEvidence");
-    const evidenceType = new InductiveTypeValue(
+    const evidenceType = new InductiveClass(
         allListDefinition, [roseType, rosePredicate], [valuesVariable]
     );
     const allListMotive = new Pi(
@@ -232,7 +232,7 @@ function buildNestedRoseFixture() {
     const headIHName = new Name("allRoseHeadIH");
     const headIHType = new Call(rosePredicate, headVariable);
     const headIHVariable = new Variable(headIHName, headIHType);
-    const tailIHName = new Name("allRoseTailIH"), tailIHType = new InductiveTypeValue(
+    const tailIHName = new Name("allRoseTailIH"), tailIHType = new InductiveClass(
         allListDefinition, [roseType, rosePredicate], [tailVariable]
     );
     const tailRecursorIHName = new Name("allRoseTailRecursorIH");
@@ -310,7 +310,7 @@ test("positivity checker accepts List<Rose<A>> and derives a nested lifting plan
 });
 test("Rose.node receives an indexed AllList induction hypothesis", () => {
     const fixture = buildNestedRoseFixture();
-    return fixture.nestedIHType instanceof InductiveTypeValue &&
+    return fixture.nestedIHType instanceof InductiveClass &&
         fixture.nestedIHType.definition == fixture.allListDefinition &&
         fixture.nestedIHType.indices.length == 1 &&
         fixture.roseRecursor.type(fixture.scopes).isDefEq(fixture.natFunctionType, fixture.scopes);
@@ -337,7 +337,7 @@ function buildNestedPairRoseFixture(mode: boolean) {
     const nodeCons: ConstructorDefinition = {
         name: new Name(`nestedPairRoseNode_${mode}`), fields: [{
             binder: new Name(`nestedPairRosePair_${mode}`), type: s => {
-                const recursiveRose = new InductiveTypeValue(
+                const recursiveRose = new InductiveClass(
                     roseDefinition, [scopedValue(s, roseA)], []
                 );
                 return pairType(recursiveRose, mode ? recursiveRose : scopedValue(s, roseA));
@@ -351,7 +351,7 @@ function buildNestedPairRoseFixture(mode: boolean) {
         [leafCons, nodeCons]
     );
     const roseInfo = roseDefinition.install(preludePairInfo.scopes);
-    const roseType = new InductiveTypeValue(roseDefinition, [natType], []);
+    const roseType = new InductiveClass(roseDefinition, [natType], []);
     const recursivePairType = pairType(roseType, mode ? roseType : natType);
     const occurrences = roseDefinition.analyzeRecursiveOccurrences(
         nodeCons,
@@ -426,7 +426,7 @@ test("nested Pair<Rose, Rose> constructs and consumes both induction hypotheses"
     const pairIndexName = new Name("nestedPairMotiveIndex");
     const pairIndex = new Variable(pairIndexName, fixture.pairType);
     const allPairEvidenceName = new Name("nestedPairMotiveEvidence");
-    const allPairEvidenceType = new InductiveTypeValue(
+    const allPairEvidenceType = new InductiveClass(
         allPairDefinition,
         allPairParameters,
         [pairIndex]
@@ -535,7 +535,7 @@ test("combined lifting adds one recursive IH for a two-parameter recursive conta
             {binder: new Name("combinedBiListHeadA"), type: s => scopedValue(s, biListA)},
             {binder: new Name("combinedBiListHeadB"), type: s => scopedValue(s, biListB)},
             {
-                binder: new Name("combinedBiListTail"), type: s => new InductiveTypeValue(
+                binder: new Name("combinedBiListTail"), type: s => new InductiveClass(
                     biListDefinition,
                     [scopedValue(s, biListA), scopedValue(s, biListB)],
                     []

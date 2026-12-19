@@ -1,11 +1,11 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass } from "../inductive/inductive.js";
 import { Call, emptyScopes, Name, Pi, PiType, Scopes, Term, TypeClosure, Variable } from "../kernel/term.js";
 import { InductiveRec } from "../inductive/recursor.js";
 
 export const zeroCons: ConstructorDefinition = {name: new Name("zero"), fields: []};
 export const succCons: ConstructorDefinition = {name: new Name("succ"), fields: [{
     binder: new Name("predecessor"),
-    type: _ => new InductiveTypeValue(natDefinition, [], [])
+    type: _ => new InductiveClass(natDefinition, [], [])
 }]};
 export const natDefinition = new InductiveDefinition(
     new Name("Nat"), 0,
@@ -13,7 +13,7 @@ export const natDefinition = new InductiveDefinition(
     [], // nor does it have any index data
     [zeroCons, succCons]
 );
-export const natType = new InductiveTypeValue(natDefinition, [], []);
+export const natType = new InductiveClass(natDefinition, [], []);
 
 function buildAddDefinition(): Term {
     const leftName = new Name("add_n"), n = new Variable(leftName, natType);

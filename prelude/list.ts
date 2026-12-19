@@ -1,4 +1,4 @@
-import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveTypeValue, scopedValue } from "../inductive/inductive.js";
+import { ConstructorDefinition, Inductive, InductiveDefinition, InductiveClass, scopedValue } from "../inductive/inductive.js";
 import { Name, Scopes, Term, Universe } from "../kernel/term.js";
 
 const listElementParameter = new Name("A");
@@ -9,7 +9,7 @@ export const listConsCons: ConstructorDefinition = {
     name: new Name("cons"),
     fields: [
         {binder: new Name("head"), type: scopes => scopedValue(scopes, listElementParameter)},
-        {binder: new Name("tail"), type: scopes => new InductiveTypeValue(
+        {binder: new Name("tail"), type: scopes => new InductiveClass(
             listDefinition, [scopedValue(scopes, listElementParameter)], []
         )}
     ]
@@ -24,8 +24,8 @@ export const listDefinition = new InductiveDefinition(
 export const installList = (scopes: Scopes) => listDefinition.install(scopes);
 
 /** this and the below functions assume that the inputs are already well-typed */
-export function listType(elementType: Term): InductiveTypeValue {
-    return new InductiveTypeValue(listDefinition, [elementType], []);
+export function listType(elementType: Term): InductiveClass {
+    return new InductiveClass(listDefinition, [elementType], []);
 }
 export function listNil(elementType: Term): Inductive {
     return new Inductive(listDefinition, listNilCons, [elementType], [], []);
