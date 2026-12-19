@@ -138,8 +138,10 @@ export class PiExpr extends Expression {
         let failure: string | undefined;
         const success = scopes.mc.transaction(() => {
             const domain = expected.inType.evaluateIn(scopes);
+            let checkedDomain = domain;
             if(this.inType != undefined) {
-                const annotatedDomain = this.inType.check(scopes).evaluateIn(scopes);
+                checkedDomain = this.inType.check(scopes);
+                const annotatedDomain = checkedDomain.evaluateIn(scopes);
                 const domainSort = annotatedDomain.type(scopes).whnf(scopes);
                 if(!(domainSort instanceof Universe)) {
                     failure = `Expected input type to be a type, but it was ${annotatedDomain.toString()}`;
@@ -158,7 +160,7 @@ export class PiExpr extends Expression {
                 vc: scopes.vc.extend(this.binder.id, neutral)
             };
             const body = this.body.verify(bodyScopes, expectedBodyType);
-            checked = new Pi(this.binder, domain, body, this.implicit);
+            checked = new Pi(this.binder, checkedDomain, body, this.implicit);
             return true;
         });
         if(!success || checked == undefined) {
