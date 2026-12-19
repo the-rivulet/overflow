@@ -1,45 +1,40 @@
-import { InductiveRec } from "../inductive/recursor.js";
-import { applyMany, Call, Name, Pi, Scopes, Term, Variable } from "../kernel/term.js";
-import { eqType, refl } from "../prelude/eq.js";
-import { addName, natDefinition, natType, successor, zero, zeroCons, succCons } from "../prelude/nat.js";
+import { InductiveRecExpr } from "../inductive/recursor.js";
+import { CallExpr, Expression, IdExpr, PiExpr } from "../kernel/expression.js";
+import { Name, Scopes } from "../kernel/term.js";
+import { eqDefinition, reflConstructor } from "../prelude/eq.js";
+import { addName, natDefinition, zeroCons, succCons } from "../prelude/nat.js";
 import { congrName } from "./eq.js";
 
-function buildAddZeroRight(scopes: Scopes): Term {
-    const add = scopes.vc.get(addName.id), congr = scopes.vc.get(congrName.id);
-    if(add == undefined) throw new Error("Nat.add must be installed before Nat.addZeroRight");
-    else if(congr == undefined) throw new Error("Eq.congr must be installed before Nat.addZeroRight");
-
-    const nName = new Name("addZeroRight_n"), n = new Variable(nName, natType);
+export function buildAddZeroRightExpression() {
+    const nName = new Name("addZeroRight_n");
     const motiveName = new Name("addZeroRight_motive_n");
-    const motiveVariable = new Variable(motiveName, natType);
-    const motive = new Pi(motiveName, natType, eqType(
-        natType, new Call(new Call(add, motiveVariable), zero), motiveVariable)
-    );
-
-    const zeroCase = refl(natType, zero);
     const predecessorName = new Name("addZeroRight_succ_n");
-    const predecessor = new Variable(predecessorName, natType);
     const ihName = new Name("addZeroRight_ih");
-    const ih = new Variable(ihName, eqType(natType, new Call(new Call(add, predecessor), zero), predecessor));
-
     const succArgumentName = new Name("addZeroRight_succ_arg");
-    const succArgument = new Variable(succArgumentName, natType);
-    const succFunction = new Pi(succArgumentName, natType, successor(succArgument));
-    const successorCase = new Pi(predecessorName, natType, new Pi(
-        ihName, ih.type(scopes), applyMany(congr, [
-            natType,
-            natType,
-            succFunction,
-            new Call(new Call(add, predecessor), zero),
-            predecessor,
-            ih
-        ])
-    ));
 
-    return new Pi(nName, natType, new InductiveRec(
-        natDefinition, [], motive,
-        new Map<symbol, Term>([[zeroCons.name.id, zeroCase], [succCons.name.id, successorCase]]), n
-    ));
+    const Nat = new IdExpr(natDefinition.name), n = new IdExpr(nName), predecessor = new IdExpr(predecessorName);
+    const zero = new IdExpr(zeroCons.name), succ = new IdExpr(succCons.name), add = new IdExpr(addName);
+    const m = new IdExpr(motiveName), reflCons = new IdExpr(reflConstructor.name), ih = new IdExpr(ihName);
+    const eqDef = new IdExpr(eqDefinition.name), succArg = new IdExpr(succArgumentName), congr = new IdExpr(congrName);
+
+    const eq = (left: Expression, right: Expression) => CallExpr.all(eqDef, Nat, left, right);
+    const addAt = (value: Expression) => CallExpr.all(add, value, zero);
+
+    const motive = new PiExpr(motiveName, Nat, eq(addAt(m), m));
+    const zeroCase = CallExpr.all(reflCons, Nat, zero);
+
+    const ihType = eq(addAt(predecessor), predecessor);
+    const succFunction = new PiExpr(succArgumentName, Nat, new CallExpr(succ, succArg));
+    const successorCase = PiExpr.all([
+        [predecessorName, Nat],
+        [ihName, ihType]
+    ], CallExpr.all(congr, Nat, Nat, succFunction, addAt(predecessor), predecessor, ih));
+
+    const recursor = new InductiveRecExpr(natDefinition, motive, new Map([
+        [zeroCons.name.id, zeroCase],
+        [succCons.name.id, successorCase]
+    ]), n);
+    return new PiExpr(nName, Nat, recursor);
 }
 
 export const addZeroRightName = new Name("Nat.addZeroRight");
@@ -48,7 +43,7 @@ export function installNatTheorems(scopes: Scopes) {
     if(scopes.tc.has(addZeroRightName.id)) {
         throw new Error(`Name ${addZeroRightName.name} is already defined`);
     }
-    const addZeroRightTerm = buildAddZeroRight(scopes).evaluateIn(scopes);
+    const addZeroRightTerm = buildAddZeroRightExpression().evaluateIn(scopes);
     const addZeroRightType = addZeroRightTerm.type(scopes);
     return {
         scopes: {

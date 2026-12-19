@@ -1,6 +1,7 @@
-import { applyMany, Call, emptyScopes, MetaContext, Name, Pi, PiType, Scopes, Term, TypeClosure, TypeContext, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { Call, emptyScopes, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "../kernel/term.js";
 import { InductiveRec } from "../inductive/recursor.js";
 import { eqDefinition, eqType, refl, reflConstructor } from "../prelude/eq.js";
+import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
 
 // helpers for constructing "J", an enigmatically named function
 function dependentPiType(
@@ -103,107 +104,86 @@ function buildJTerm(): Term {
 export const jName = new Name("J");
 export const jDefinition = buildJTerm();
 
-function buildSymmetryTerm(): Term {
-    const typeBinder = new Name("sym_A"), type = new Variable(typeBinder, new Universe(0));
-    const leftBinder = new Name("sym_x"), left = new Variable(leftBinder, type);
-    const rightBinder = new Name("sym_y"), right = new Variable(rightBinder, type);
-    const proofBinder = new Name("sym_p"), proof = new Variable(proofBinder, eqType(type, left, right));
+// some equality theorems
+const eq = (type: Expression, left: Expression, right: Expression) =>
+    CallExpr.all(new IdExpr(eqDefinition.name), type, left, right);
+const reflExpr = (type: Expression, value: Expression) =>
+    CallExpr.all(new IdExpr(reflConstructor.name), type, value);
 
-    const motiveRightBinder = new Name("sym_motive_y");
-    const motiveRight = new Variable(motiveRightBinder, type);
-    const motiveProofBinder = new Name("sym_motive_p");
-    const motive = new Pi(
-        motiveRightBinder,
-        type,
-        new Pi(
-            motiveProofBinder,
-            eqType(type, left, motiveRight),
-            eqType(type, motiveRight, left)
-        )
-    );
+function buildSymmetryExpression() {
+    const AName = new Name("sym_A"), xName = new Name("sym_x");
+    const yName = new Name("sym_y"), pName = new Name("sym_p");
+    const motiveYName = new Name("sym_motive_y"), motivePName = new Name("sym_motive_p");
 
-    const symmetry = applyMany(jDefinition, [type, left, motive, refl(type, left), right, proof]);
-    return new Pi(typeBinder, new Universe(0), new Pi(
-        leftBinder, type, new Pi(
-            rightBinder, type, new Pi(proofBinder, eqType(type, left, right), symmetry)
-        )
-    ));
+    const A = new IdExpr(AName), x = new IdExpr(xName), y = new IdExpr(yName), p = new IdExpr(pName);
+
+    const motive = PiExpr.all([
+        [motiveYName, A],
+        [motivePName, eq(A, x, new IdExpr(motiveYName))]
+    ], eq(A, new IdExpr(motiveYName), x));
+
+    return PiExpr.all([
+        [AName, new UniverseExpr()],
+        [xName, A],
+        [yName, A],
+        [pName, eq(A, x, y)]
+    ], CallExpr.all(new IdExpr(jName), A, x, motive, reflExpr(A, x), y, p))
 }
 
-function buildTransitivityTerm(): Term {
-    const typeBinder = new Name("trans_A"), type = new Variable(typeBinder, new Universe(0));
-    const leftBinder = new Name("trans_x"), left = new Variable(leftBinder, type);
-    const middleBinder = new Name("trans_y"), middle = new Variable(middleBinder, type);
-    const rightBinder = new Name("trans_z"), right = new Variable(rightBinder, type);
-    const firstProofBinder = new Name("trans_p"), firstProof = new Variable(firstProofBinder, eqType(type, left, middle));
-    const secondProofBinder = new Name("trans_q"), secondProof = new Variable(secondProofBinder, eqType(type, middle, right));
+function buildTransitivityExpression() {
+    const AName = new Name("trans_A"), xName = new Name("trans_x");
+    const yName = new Name("trans_y"), zName = new Name("trans_z");
+    const pName = new Name("trans_p"), qName = new Name("trans_q");
+    const motiveZName = new Name("trans_motive_z"), motiveQName = new Name("trans_motive_q");
 
-    const motiveRightBinder = new Name("trans_motive_z");
-    const motiveRight = new Variable(motiveRightBinder, type);
-    const motiveProofBinder = new Name("trans_motive_q");
-    const motive = new Pi(motiveRightBinder, type, new Pi(
-        motiveProofBinder,
-        eqType(type, middle, motiveRight),
-        eqType(type, left, motiveRight)
-    ));
+    const A = new IdExpr(AName), x = new IdExpr(xName), y = new IdExpr(yName);
+    const z = new IdExpr(zName), p = new IdExpr(pName), q = new IdExpr(qName);
 
-    // Compose J with the first proof as its reflexivity case, eliminating
-    // the second proof. The recursor captures that proof from this scope.
-    const transitivity = applyMany(jDefinition, [type, middle, motive, firstProof, right, secondProof]);
-    return new Pi(typeBinder, new Universe(0), new Pi(
-        leftBinder, type, new Pi(
-            middleBinder, type, new Pi(
-                rightBinder, type, new Pi(
-                    firstProofBinder, eqType(type, left, middle), new Pi(
-                        secondProofBinder,
-                        eqType(type, middle, right),
-                        transitivity
-                    )
-                )
-            )
-        )
-    ));
+    const motive = PiExpr.all([
+        [motiveZName, A],
+        [motiveQName, eq(A, y, new IdExpr(motiveZName))]
+    ], eq(A, x, new IdExpr(motiveZName)));
+
+    return PiExpr.all([
+        [AName, new UniverseExpr()],
+        [xName, A],
+        [yName, A],
+        [zName, A],
+        [pName, eq(A, x, y)],
+        [qName, eq(A, y, z)]
+    ], CallExpr.all(new IdExpr(jName), A, y, motive, p, z, q));
 }
 
-function buildCongruenceTerm(): Term {
-    const typeAName = new Name("congr_A"), typeA = new Variable(typeAName, new Universe(0));
-    const typeBName = new Name("congr_B"), typeB = new Variable(typeBName, new Universe(0));
+export function buildCongruenceExpression() {
+    const typeAName = new Name("congr_A"), typeBName = new Name("congr_B");
+    const functionName = new Name("congr_f"), leftName = new Name("congr_x");
+    const rightName = new Name("congr_y"), proofName = new Name("congr_p");
     const functionArgumentName = new Name("congr_function_argument");
-    const baseScopes = typeB.addTo(typeA.addTo(emptyScopes()));
-    const functionType = new PiType(
-        functionArgumentName, typeA,
-        new TypeClosure(functionArgumentName, typeA, () => typeB, baseScopes, typeB)
-    );
-    const functionName = new Name("congr_f"), fn = new Variable(functionName, functionType);
-    const leftName = new Name("congr_x"), left = new Variable(leftName, typeA);
-    const rightName = new Name("congr_y"), right = new Variable(rightName, typeA);
-    const proofName = new Name("congr_p"), proof = new Variable(proofName, eqType(typeA, left, right));
+    const motiveRightName = new Name("congr_motive_y"), motiveProofName = new Name("congr_motive_p");
 
-    const motiveRightName = new Name("congr_motive_y"), motiveRight = new Variable(motiveRightName, typeA);
-    const motiveProofName = new Name("congr_motive_p");
-    const motive = new Pi(motiveRightName, typeA, new Pi(
-        motiveProofName,
-        eqType(typeA, left, motiveRight),
-        eqType(typeB, new Call(fn, left), new Call(fn, motiveRight))
-    ));
-    const baseCase = refl(typeB, new Call(fn, left));
-    const result = applyMany(jDefinition, [typeA, left, motive, baseCase, right, proof]);
-    return new Pi(typeAName, new Universe(0), new Pi(
-        typeBName, new Universe(0), new Pi(
-            functionName, functionType, new Pi(
-                leftName, typeA, new Pi(
-                    rightName, typeA, new Pi(
-                        proofName, eqType(typeA, left, right), result
-                    )
-                )
-            )
-        )
-    ));
+    const A = new IdExpr(typeAName), B = new IdExpr(typeBName), f = new IdExpr(functionName);
+    const x = new IdExpr(leftName), y = new IdExpr(rightName), p = new IdExpr(proofName);
+
+    const fx = new CallExpr(f, x);
+    const functionType = new PiTypeExpr(functionArgumentName, A, B);
+    const motive = PiExpr.all([
+        [motiveRightName, A],
+        [motiveProofName, eq(A, x, new IdExpr(motiveRightName))]
+    ], eq(B, fx, new CallExpr(f, new IdExpr(motiveRightName))));
+
+    return PiExpr.all([
+        [typeAName, new UniverseExpr()],
+        [typeBName, new UniverseExpr()],
+        [functionName, functionType],
+        [leftName, A],
+        [rightName, A],
+        [proofName, eq(A, x, y)]
+    ], CallExpr.all(new IdExpr(jName), A, x, motive, reflExpr(B, fx), y, p));
 }
 
-export const symmName = new Name("Eq.symm"), symDefinition = buildSymmetryTerm();
-export const transName = new Name("Eq.trans"), transDefinition = buildTransitivityTerm();
-export const congrName = new Name("Eq.congr"), congrDefinition = buildCongruenceTerm();
+export const symmName = new Name("Eq.symm"), symDefinition = buildSymmetryExpression();
+export const transName = new Name("Eq.trans"), transDefinition = buildTransitivityExpression();
+export const congrName = new Name("Eq.congr"), congrDefinition = buildCongruenceExpression();
 
 /** expects this scope to already have eq installed */
 export function installEqTheorems(scopes: Scopes) {

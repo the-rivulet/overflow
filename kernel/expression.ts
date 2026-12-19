@@ -14,6 +14,10 @@ export abstract class Expression {
             throw new Error(`Expected an expression of type ${expectedType.toString()}, but it was ${actualType.toString()}`);
         } else return checked;
     }
+    /** convenience for .check(s).evaluateIn(s) */
+    evaluateIn(scopes: Scopes) {
+        return this.check(scopes).evaluateIn(scopes);
+    }
 }
 
 /** the expression form of `Universe` */
@@ -67,6 +71,9 @@ export class PiTypeExpr extends Expression {
             inType,
             new TypeClosure(this.binder, inType, innerScopes => outType.evaluateIn(innerScopes), scopes, outType)
         );
+    }
+    static all(params: ([Name, Expression])[], result: Expression) {
+        return params.reduceRight((current, arg) => new PiTypeExpr(...arg, current), result);
     }
 }
 
@@ -152,6 +159,9 @@ export class PiExpr extends Expression {
         }
         return checked;
     }
+    static all(params: ([Name] | [Name, Expression])[], result: Expression) {
+        return params.reduceRight((current, arg) => arg.length == 1 ? new PiExpr(arg[0], current) : new PiExpr(...arg, current), result);
+    }
 }
 
 export class CallExpr extends Expression {
@@ -204,5 +214,8 @@ export class CallExpr extends Expression {
             throw new Error("Could not resolve the unknown type into a PiType");
         }
         return resolved;
+    }
+    static all(func: Expression, ...args: Expression[]) {
+        return args.reduce((current, arg) => new CallExpr(current, arg), func);
     }
 }
