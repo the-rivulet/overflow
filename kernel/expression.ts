@@ -1,4 +1,4 @@
-import { Call, ClosedPiType, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
+import { Call, ClosedPiType, Let, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
 
 /** expressions, one of the fundamental parts of the language. this is the part that is directly written. */
 export abstract class Expression {
@@ -229,5 +229,62 @@ export class CallExpr extends Expression {
     }
     static all(func: Expression, ...args: Expression[]) {
         return args.reduce((current, arg) => new CallExpr(current, arg), func);
+    }
+}
+
+/** An expression for constructing a local definition. */
+export class LetExpr extends Expression {
+    public type: Expression | undefined;
+    public value: Expression;
+    public body: Expression;
+    // overloads to handle either passing an expected type or not
+    constructor(binder: Name, value: Expression, body: Expression);
+    constructor(binder: Name, inType: Expression | undefined, value: Expression, body: Expression);
+    // handle both overloads at once
+    constructor(public binder: Name, inTypeOrValue: Expression, valueOrBody: Expression, body?: Expression) {
+        super();
+        if(body == undefined) {
+            this.type = undefined;
+            this.value = inTypeOrValue;
+            this.body = valueOrBody;
+        } else {
+            this.type = inTypeOrValue;
+            this.value = valueOrBody;
+            this.body = body;
+        }
+    }
+    toString() {
+        const annotation = this.type == undefined ? "" : ` : ${this.type.toString()}`;
+        return `let ${this.binder.name}${annotation} := ${this.value.toString()}; ${this.body.toString()}`;
+    }
+    checkInner(scopes: Scopes, expectedType?: Term) {
+        let type: Term, value: Term;
+        if(this.type !== undefined) {
+            type = this.type.check(scopes).evaluateIn(scopes);
+            if (!(type.type(scopes).whnf(scopes) instanceof Universe)) {
+                throw new Error(`Expected let annotation to be a type, but it was ${type.toString()}`);
+            }
+            value = this.value.verify(scopes, type);
+        } else {
+            value = this.value.check(scopes);
+            type = value.type(scopes).evaluateIn(scopes);
+        }
+        const neutral = new Variable(this.binder, type);
+        const bodyScopes = neutral.addTo(scopes);
+        const body = expectedType == undefined
+            ? this.body.check(bodyScopes)
+            : this.body.verify(bodyScopes, expectedType);
+        return new Let(this.binder, type, value, body);
+    }
+    check(scopes: Scopes, expectedType?: Term) {
+        let result: Let | undefined;
+        const success = scopes.mc.transaction(() => {
+            result = this.checkInner(scopes, expectedType);
+            return true;
+        });
+        if (!success || result == undefined) {
+            throw new Error(`Failed to check let expression: ${this.toString()}`);
+        }
+        return result;
     }
 }

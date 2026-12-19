@@ -668,3 +668,106 @@ export class Call extends Term {
 export function applyMany(functionTerm: Term, args: Term[]) {
     return args.reduce((result, argument) => new Call(result, argument), functionTerm);
 }
+
+/** A local definition. Evaluation substitutes its value into the body. */
+export class Let extends Term {
+    dependencies: ReadonlySet<symbol>;
+    freeVariables: ReadonlySet<symbol>;
+    constructor(public binder: Name, public valueType: Term, public value: Term, public body: Term) {
+        super();
+        this.dependencies = new Set([
+            ...value.dependencies,
+            ...valueType.dependencies,
+            ...body.dependencies
+        ]);
+        this.freeVariables = new Set([
+            ...value.freeVariables,
+            ...valueType.freeVariables,
+            ...[...body.freeVariables].filter(id => id !== binder.id)
+        ]);
+    }
+    toString() {
+        return `let ${this.binder.name} : ${this.valueType.toString()} := ${this.value.toString()}; ${this.body.toString()}`;
+    }
+    /** if there is still a metavariable around, don't un-let-ify yet */
+    hasPendingLocalMetavariable(term: Term, scopes: Scopes) {
+        for(const id of term.dependencies) {
+            const declaration = scopes.mc.getDeclaration(id);
+            if (declaration != undefined && scopes.mc.get(id) == undefined && declaration.localTC.has(this.binder.id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    isDefEq(other: Term, scopes: Scopes): boolean {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        // lets typically disappear during WHNF, unless there is
+        // an unresolved metavariable somewhere.
+        if(left instanceof Let || right instanceof Let) {
+            if(!(left instanceof Let && right instanceof Let)) return false;
+            else if(left == right) return true;
+            else if(!left.valueType.isDefEq(right.valueType, scopes)) return false;
+            else if (!left.value.isDefEq(right.value, scopes)) return false;
+            const common = new Variable(new Name(`_${left.binder.name}`), left.valueType.evaluateIn(scopes));
+            const bodyScopes: Scopes = {
+                ...scopes,
+                tc: scopes.tc
+                    .extend(left.binder.id, left.valueType)
+                    .extend(right.binder.id, right.valueType),
+                vc: scopes.vc
+                    .extend(left.binder.id, common)
+                    .extend(right.binder.id, common)
+            };
+            return left.body.isDefEq(right.body, bodyScopes);
+        }
+        return left == right || left.isDefEq(right, scopes);
+    }
+    type(scopes: Scopes): Term {
+        const value = this.value.evaluateIn(scopes);
+        const valueType = this.valueType.evaluateIn(scopes);
+        const bodyScopes: Scopes = {
+            ...scopes,
+            tc: scopes.tc.extend(this.binder.id, valueType),
+            vc: scopes.vc.extend(this.binder.id, value)
+        };
+        const bodyType = this.body.type(bodyScopes).evaluateIn(bodyScopes);
+        if(this.hasPendingLocalMetavariable(bodyType, scopes)) {
+            return new Let(this.binder, value, valueType, bodyType);
+        }
+        return bodyType;
+    }
+    override evaluate(vc: ValueContext): Term {
+        if(this.body.dependencies.size) return this;
+        const value = this.value.evaluate(vc);
+        return this.body.evaluate(vc.extend(this.binder.id, value));
+    }
+    override evaluateIn(scopes: Scopes): Term {
+        const value = this.value.evaluateIn(scopes);
+        const valueType = this.valueType.evaluateIn(scopes);
+        const bodyScopes: Scopes = {
+            ...scopes,
+            tc: scopes.tc.extend(this.binder.id, valueType),
+            vc: scopes.vc.extend(this.binder.id, value)
+        };
+        const body = this.body.evaluateIn(bodyScopes);
+        if(this.hasPendingLocalMetavariable(body, scopes)) {
+            if(value == this.value && valueType == this.valueType && body == this.body) return this;
+            else return new Let(this.binder, value, valueType, body);
+        }
+        return body;
+    }
+    override normalize(scopes: Scopes): Term {
+        const head = this.whnf(scopes);
+        if(head != this) return head.normalize(scopes);
+        const value = this.value.normalize(scopes);
+        const type = this.valueType.normalize(scopes);
+        const bodyScopes: Scopes = {
+            ...scopes,
+            tc: scopes.tc.extend(this.binder.id, type),
+            vc: scopes.vc.extend(this.binder.id, value)
+        };
+        const body = this.body.normalize(bodyScopes);
+        if(value == this.value && type == this.valueType && body == this.body) return this;
+        else return new Let(this.binder, value, type, body);
+    }
+}
