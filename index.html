@@ -1,0 +1,136 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Overflow//Redesigned</title>
+    <style>
+        body {
+            font-family: 'Lucida Sans', 'Lucida Sans Regular', 'Lucida Grande', 'Lucida Sans Unicode', Geneva, Verdana, sans-serif;
+            max-width: 80%;
+            margin: 2rem auto;
+            padding: 0 1rem;
+            background-color: #001;
+            color: white;
+        }
+
+        #editor {
+            background-color: #113;
+            border: 1px solid #335;
+            border-radius: 4px;
+            overflow: hidden;
+        }
+
+        .cm-gutterElement {
+            color: #bbb;
+        }
+
+        .cm-gutters {
+            background-color: #102 !important;
+        }
+
+        .cm-activeLineGutter {
+            background-color: #224 !important;
+            color: white;
+        }
+
+        .cm-cursor {
+            border-left-color: white !important;
+        }
+
+        .cm-editor {
+            min-height: 300px;
+            font-size: 14px;
+        }
+
+        .cm-scroller {
+            overflow: auto;
+        }
+
+        .cm-lintRange-error {
+            background-image: none !important;
+            color: rgb(255, 50, 118);
+        }
+
+        .cm-activeLine {
+            background-color: rgba(255, 255, 255, 0.08) !important;
+        }
+
+        .cm-selectionLayer .cm-selectionBackground {
+            background-color: rgba(53, 255, 248, 0.6) !important;
+            z-index: 90000 !important;
+        }
+
+        .cm-selectionMatch {
+            background-color: rgba(53, 255, 248, 0.3) !important;
+        }
+
+        .cm-tooltip:has(.overflow-tooltip), .cm-tooltip:has(.overflow-error-tooltip) {
+            background: transparent;
+            border: none;
+            padding: 0;
+            box-shadow: none;
+        }
+
+        .overflow-tooltip, .overflow-error-tooltip {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+            min-width: 12rem;
+            padding: 0.75rem;
+            border: 1px solid #555;
+            border-radius: 6px;
+            background-color: #222;
+            color: white;
+            font-size: 0.875rem;
+            line-height: 1.5;
+        }
+
+        .overflow-tooltip:hover, .overflow-error-tooltip:hover {
+            display: none;
+        }
+
+        .overflow-tooltip-heading {
+            color: #bbb;
+            font-size: 0.7rem;
+        }
+
+        .overflow-error-tooltip {
+            background-color: rgb(24, 14, 17);
+            color: rgb(255, 50, 118);
+        }
+
+        .cm-type-hover-highlight {
+            color: rgb(45, 255, 241);
+        }
+
+        #parse-result {
+            background-color: rgb(21, 21, 21);
+            border: 1px solid #444;
+            border-radius: 4px;
+            padding: 1rem;
+            white-space: pre-wrap;
+            min-height: 2rem;
+        }
+
+        #parse-result.error {
+            background-color: rgb(24, 14, 17);
+            color: rgb(255, 50, 118);
+        }
+
+        button {
+            margin-top: 0.75rem;
+            padding: 0.5rem 1rem;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Overflow//Redesigned</h1>
+    <div id="editor"></div>
+    <br/>
+    <div id="parse-result">Not run yet.</div>
+    <script type="module" src="/web/main.ts"></script>
+</body>
+</html>

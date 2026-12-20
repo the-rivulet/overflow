@@ -241,6 +241,7 @@ export class Metavariable extends Term {
     }
 }
 let nextMetaId = 0; // increment when a metavariable is created
+export function resetMetaCounter() { nextMetaId = 0; }
 
 /** regular variables. these are a little bit simpler than the meta kind. */
 export class Variable extends Term {
@@ -398,7 +399,7 @@ export class PiType extends Term {
     }
     get dependencies() { return this.ownDependencies; }
     get freeVariables() { return this.ownFreeVars; }
-    toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
+    toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} → ${this.outType.toString()}`; }
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof PiType && right instanceof PiType)) return false;
@@ -496,7 +497,7 @@ export class Pi extends Term {
     }
     get dependencies() { return this.ownDependencies; }
     get freeVariables() { return this.ownFreeVars; }
-    toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
+    toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} => { ${this.body.toString()} }`; }
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof Pi && right instanceof Pi)) return false;

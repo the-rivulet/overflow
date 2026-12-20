@@ -52,7 +52,7 @@ export function insertLeadingImplicitArguments(term: Term, scopes: Scopes) {
 /** the expression for constructing a `PiType` */
 export class PiTypeExpr extends Expression {
     constructor(public binder: Name, public inType: Expression, public outType: Expression, public implicit = false) { super(); }
-    toString() { return `(${this.binder.name} : ${this.inType.toString()}) -> ${this.outType.toString()}`; }
+    toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} → ${this.outType.toString()}`; }
     check(scopes: Scopes) {
         const inType = this.inType.check(scopes).evaluateIn(scopes);
         const inputSort = inType.type(scopes).whnf(scopes);
@@ -106,7 +106,7 @@ export class PiExpr extends Expression {
     }
     toString() {
         const input = this.inType ? `${this.binder.name} : ${this.inType.toString()}` : this.binder.name;
-        return `(${input}) => { ${this.body.toString()} }`;
+        return `${this.implicit ? "{" : "("}${input}${this.implicit ? ")" : "}"} => { ${this.body.toString()} }`;
     }
     check(scopes: Scopes) {
         // when no annotation is supplied, create an unknown small type
@@ -194,7 +194,7 @@ export class CallExpr extends Expression {
     static provisionalPiType(type: Term, scopes: Scopes): PiType {
         const reduced = type.whnf(scopes);
         if(reduced instanceof PiType) return reduced;
-        else if(!(reduced instanceof Metavariable)) throw new Error("Expected a function type for `provisionalPiType`.");
+        else if(!(reduced instanceof Metavariable)) throw new Error(`Expected to call a function, but called ${reduced.toString()}`);
         const metaScopes: Scopes = {tc: reduced.localTC, vc: reduced.localVC, mc: scopes.mc};
         const expectedSort = reduced.expectedType.whnf(metaScopes);
         if(!(expectedSort instanceof Universe)) {

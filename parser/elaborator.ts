@@ -1,6 +1,6 @@
 import { ConstructorDefinition, InductiveDefinition } from "../inductive/inductive.js";
 import { CallExpr, Expression, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
-import { Name, Scopes, Term, Universe, Variable } from "../kernel/term.js";
+import { Let, Name, Pi, PiType, Scopes, Term, Universe, Variable } from "../kernel/term.js";
 import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, Span, Syntax, UniverseS } from "./parser.js";
 
 type Names = ReadonlyMap<string, Name>;
@@ -12,8 +12,8 @@ export interface ElaboratorOptions {
 
 /** turns out it's more convenient not to write out the line and column everywhere */
 export class ElaborationError extends Error {
-    constructor(message: string, span?: Span) {
-        super(span ? `${message} at ${span.start.line}:${span.start.column}` : message);
+    constructor(message: string, public span: Span = {start: {progress: 0, line: 1, column: 1}, end: {progress: 0, line: 1, column: 1}}) {
+        super(span ? `Elaboration failed: ${message} at ${span.start.line}:${span.start.column}` : message);
         this.name = "ElaborationError";
     }
 }
@@ -32,11 +32,59 @@ export interface InstalledSourceInductive {
     value: Term;
     constructors: ReadonlyMap<string, InstalledSourceDefinition>;
 }
+/** the inferred type of an expression and its original location */
+export interface SourceAnnotation {
+    span: Span;
+    type: Term;
+    name?: string;
+}
 export interface ElaboratedModule {
     scopes: Scopes;
     definitions: ReadonlyMap<string, InstalledSourceDefinition>;
     inductives: ReadonlyMap<string, InstalledSourceInductive>;
+    annotations: SourceAnnotation[];
 }
+
+/** wraps an expression, calling `record` every time its type is checked */
+class SourceAnnotatedExpression extends Expression {
+    constructor(
+        public inner: Expression,
+        public span: Span,
+        public record: (annotation: SourceAnnotation) => void,
+        public name?: string,
+        public binderDeclaration?: { span: Span; name: string }
+    ) { super(); }
+    toString() { return this.inner.toString(); }
+    recordAfterCheck(term: Term, scopes: Scopes) {
+        this.record({span: this.span, type: term.type(scopes), name: this.name});
+        if(this.binderDeclaration != undefined) {
+            let binderType: Term | undefined;
+            if(term instanceof Pi || term instanceof PiType) {
+                binderType = term.inType.evaluateIn(scopes);
+            } else if(term instanceof Let) {
+                binderType = term.valueType.evaluateIn(scopes);
+            }
+            if(binderType != undefined) {
+                this.record({
+                    span: this.binderDeclaration.span,
+                    type: binderType,
+                    name: this.binderDeclaration.name
+                });
+            }
+        }
+    }
+    check(scopes: Scopes): Term {
+        const term = this.inner.check(scopes);
+        this.recordAfterCheck(term, scopes);
+        return term;
+    }
+    override verify(scopes: Scopes, expectedType: Term): Term {
+        const term = this.inner.verify(scopes, expectedType);
+        this.recordAfterCheck(term, scopes);
+        return term;
+    }
+}
+
 export type InductiveFieldDefinition = {
     binder: Name;
     type: (scopes: Scopes) => Term;
@@ -47,9 +95,17 @@ export type InductiveFieldDefinition = {
 export class Elaborator {
     globals: Map<string, Name>;
     operators: Names;
+    annotations = new Map<string, SourceAnnotation>();
     constructor(public currentScopes: Scopes, options: ElaboratorOptions = {}) {
         this.globals = new Map(options.globals);
         this.operators = options.operators ?? new Map();
+    }
+    get sourceAnnotations() {
+        return [...this.annotations.values()].sort((a, b) => a.span.start.progress - b.span.start.progress || b.span.end.progress - a.span.end.progress);
+    }
+    recordAnnotation(annotation: SourceAnnotation) {
+        const key = `${annotation.span.start.progress}:${annotation.span.end.progress}`;
+        this.annotations.set(key, annotation);
     }
     /** a copy of the currently known global names */
     get globalNames(): Names{
@@ -66,6 +122,7 @@ export class Elaborator {
     }
     /** `elaborate` and install a module */
     elaborateModule(module: ModuleS): ElaboratedModule {
+        this.annotations.clear();
         const definitions = new Map<string, InstalledSourceDefinition>();
         const inductives = new Map<string, InstalledSourceInductive>();
         for(const declaration of module.decls) {
@@ -77,31 +134,37 @@ export class Elaborator {
                 definitions.set(definition.sourceName, definition);
             }
         }
-        return {scopes: this.currentScopes, definitions, inductives};
+        return {
+            scopes: this.currentScopes,
+            definitions,
+            inductives,
+            annotations: this.sourceAnnotations
+        };
     }
     elaborate(syntax: Syntax, locals: Names = new Map()): Expression {
         try {
+            let expression: Expression;
             if(syntax instanceof NameS) {
                 const name = locals.get(syntax.name) ?? this.globals.get(syntax.name);
                 if(name == undefined) throw new ElaborationError(`Unknown name "${syntax.name}"`, syntax.span);
-                return new IdExpr(name);
+                expression = new IdExpr(name);
             } else if(syntax instanceof UniverseS) {
-                return new UniverseExpr(syntax.level);
+                expression = new UniverseExpr(syntax.level);
             } else if(syntax instanceof CallS) {
-                return new CallExpr(
+                expression = new CallExpr(
                     this.elaborate(syntax.func, locals),
                     this.elaborate(syntax.arg, locals)
                 );
             } else if(syntax instanceof PiS) {
-                return this.elaborateLambda(syntax.binder, syntax.body, locals);
+                expression = this.elaborateLambda(syntax.binder, syntax.body, locals);
             } else if(syntax instanceof PiTypeS) {
-                return this.elaboratePiType(syntax, locals);
+                expression = this.elaboratePiType(syntax, locals);
             } else if(syntax instanceof LetS) {
-                return this.elaborateLet(syntax, locals);
+                expression = this.elaborateLet(syntax, locals);
             } else if(syntax instanceof InfixS) {
-                return this.elaborateInfix(syntax, locals);
+                expression = this.elaborateInfix(syntax, locals);
             } else if(syntax instanceof GroupS) {
-                return this.elaborate(syntax.expr, locals);
+                expression = this.elaborate(syntax.expr, locals);
             } else if(
                 syntax instanceof DefinitionS ||
                 syntax instanceof InductiveS ||
@@ -109,6 +172,22 @@ export class Elaborator {
             ) {
                 throw new ElaborationError("A declaration cannot be used as an expression", syntax.span);
             } else throw new ElaborationError(`Unsupported syntax node "${syntax.constructor.name}"`, syntax.span);
+            // return and annotate it
+            let binderDeclaration: { span: Span; name: string } | undefined;
+            if(syntax instanceof PiS) {
+                binderDeclaration = {span: syntax.binder.nameSpan, name: syntax.binder.name};
+            } else if(syntax instanceof PiTypeS && syntax.binder != undefined) {
+                binderDeclaration = {span: syntax.binder.nameSpan, name: syntax.binder.name};
+            } else if(syntax instanceof LetS) {
+                binderDeclaration = {span: syntax.binderSpan, name: syntax.binder};
+            }
+            return new SourceAnnotatedExpression(
+                expression,
+                syntax.span,
+                annotation => this.recordAnnotation(annotation),
+                syntax instanceof NameS ? syntax.name : undefined,
+                binderDeclaration
+            );
         } catch(error) {
             if(error instanceof ElaborationError) throw error;
             else throw new ElaborationError(
@@ -307,14 +386,43 @@ export class Elaborator {
                 if(type == undefined || value == undefined) {
                     throw new Error(`Kernel did not install constructor "${sourceConstructor.name}"`);
                 }
-                this.globals.set(sourceConstructor.name, kernelConstructor.name);
+                this.globals.set(
+                    `${declaration.name}.${sourceConstructor.name}`,
+                    kernelConstructor.name
+                );
                 installedConstructors.set(sourceConstructor.name, {
                     sourceName: sourceConstructor.name,
                     name: kernelConstructor.name,
                     type,
                     value
                 });
+                this.recordAnnotation({
+                    span: sourceConstructor.nameSpan,
+                    type,
+                    name: `${declaration.name}.${sourceConstructor.name}`
+                });
+                this.recordTelescopeAnnotations(
+                    type,
+                    [
+                        ...declaration.parameters.map(() => undefined),
+                        ...sourceConstructor.fields.map(field => field.nameSpan)
+                    ],
+                    installed.scopes
+                );
             }
+            this.recordAnnotation({
+                span: declaration.nameSpan,
+                type: installed.familyType,
+                name: declaration.name
+            });
+            this.recordTelescopeAnnotations(
+                installed.familyType,
+                [
+                    ...declaration.parameters.map(parameter => parameter.nameSpan),
+                    ...this.collectPiBinderSpans(declaration.familyType)
+                ],
+                installed.scopes
+            );
             return {
                 sourceName: declaration.name,
                 name: familyName,
@@ -393,13 +501,46 @@ export class Elaborator {
                 const expected = resultScopes.vc.get(parameter.binder.id)!;
                 const actual = this.checkSyntax(parameterArguments[i]!, locals, resultScopes).evaluateIn(resultScopes);
                 if(!actual.isDefEq(expected, resultScopes)) {
-                    throw new ElaborationError(`Constructor "${constructor.name}" must return "${declaration.name}" with its declared parameters in order; argument ${i + 1} does not match parameter "${parameter.binder.name}"`);
+                    throw new ElaborationError(
+                        `Constructor "${constructor.name}" must return "${declaration.name}" with its declared parameters in order; argument ${i + 1} does not match parameter "${parameter.binder.name}"`,
+                        parameterArguments[i]!.span
+                    );
                 }
             }
             return indexArguments.map(argument => this.checkSyntax(argument, locals, resultScopes));
         };
     }
-
+    recordTelescopeAnnotations(
+        type: Term,
+        spans: readonly (Span | undefined)[],
+        initialScopes: Scopes
+    ) {
+        let currentType = type;
+        let scopes = initialScopes;
+        for(const span of spans) {
+            const reduced = currentType.whnf(scopes);
+            if(!(reduced instanceof PiType)) return;
+            if(span != undefined) {
+                this.recordAnnotation({
+                    span,
+                    type: reduced.inType.evaluateIn(scopes),
+                    name: reduced.binder.name
+                });
+            }
+            const variable = new Variable(reduced.binder, reduced.inType);
+            currentType = reduced.outType.apply(variable, scopes);
+            scopes = variable.addTo(scopes);
+        }
+    }
+    private collectPiBinderSpans(syntax: Syntax): (Span | undefined)[] {
+        const spans: (Span | undefined)[] = [];
+        let current = this.unwrapGroups(syntax);
+        while(current instanceof PiTypeS) {
+            spans.push(current.binder?.nameSpan);
+            current = this.unwrapGroups(current.codomain);
+        }
+        return spans;
+    }
     // utilities
     unwrapGroups(syntax: Syntax) {
         let result = syntax;
@@ -460,6 +601,11 @@ export class Elaborator {
             }
             value = value.evaluateIn(this.currentScopes);
             type = type.evaluateIn(this.currentScopes);
+            this.recordAnnotation({
+                span: declaration.nameSpan,
+                type,
+                name: declaration.name
+            });
             // install it!
             this.currentScopes = {
                 ...this.currentScopes,
@@ -469,7 +615,8 @@ export class Elaborator {
             this.globals.set(declaration.name, name);
             return {sourceName: declaration.name, name, type, value};
         } catch(error) {
-            throw new ElaborationError(
+            if(error instanceof ElaborationError) throw error;
+            else throw new ElaborationError(
                 error instanceof Error ? error.message : String(error),
                 declaration.span
             );

@@ -11,6 +11,13 @@ function combineSpans(first: Span, last: Span): Span {
     return { start: first.start, end: last.end };
 }
 
+export class ParseError extends Error {
+    constructor(message: string, public span: Span = {start: {progress: 0, line: 1, column: 1}, end: {progress: 0, line: 1, column: 1}}) {
+        super(span ? `Parse failed: ${message} at ${span.start.line}:${span.start.column}` : message);
+        this.name = "ParseError";
+    }
+}
+
 export enum TokenKind { identifier, number, keyword, operator, punctuation, eof }
 export interface Token {
     kind: TokenKind;
@@ -75,7 +82,7 @@ export class Lexer {
             }
             return this.makeToken(TokenKind.operator, text, start);
         }
-        throw new Error(`Could not parse "${character}" at ${start.line}:${start.column}`);
+        throw new ParseError(`Could not parse "${character}"`, {start, end: start});
     }
     // helpers to scan specific things
     scanIdentifier(start: SourcePosition) {
@@ -143,6 +150,16 @@ export class Lexer {
         const character = this.peekCharacter();
         if(character == "") return "";
         this.progress++;
+        if(character == "\r") {
+            if(this.peekCharacter() == "\n") this.progress++;
+            this.line++;
+            this.column = 1;
+        } else if(character == "\n") {
+            this.line++;
+            this.column = 1;
+        } else {
+            this.column++;
+        }
         return character;
     }
     isIdentifierStart(character: string) {
@@ -162,6 +179,7 @@ export interface Binder {
     name: string;
     annotation?: Syntax;
     implicit: boolean;
+    nameSpan: Span;
     span: Span;
 }
 export abstract class Syntax { constructor(public span: Span) {} }
@@ -170,12 +188,12 @@ export class UniverseS extends Syntax { constructor(public level: number, span: 
 export class CallS extends Syntax { constructor(public func: Syntax, public arg: Syntax, span: Span) { super(span); } }
 export class PiS extends Syntax { constructor(public binder: Binder, public body: Syntax, span: Span) { super(span); } }
 export class PiTypeS extends Syntax { constructor(public binder: Binder | undefined, public domain: Syntax, public codomain: Syntax, public implicit: boolean, span: Span) { super(span); } }
-export class LetS extends Syntax { constructor(public binder: string, public annotation: Syntax | undefined, public value: Syntax, public then: Syntax, span: Span) { super(span); } }
+export class LetS extends Syntax { constructor(public binder: string, public annotation: Syntax | undefined, public value: Syntax, public then: Syntax, span: Span, public binderSpan: Span = span) { super(span); } }
 export class InfixS extends Syntax { constructor(public operator: string, public left: Syntax, public right: Syntax, span: Span) { super(span); } }
 export class GroupS extends Syntax { constructor(public expr: Syntax, span: Span) { super(span); } }
-export class DefinitionS extends Syntax { constructor(public name: string, public type: Syntax | undefined, public value: Syntax, span: Span) { super(span); } }
-export class ConstructorS extends Syntax {constructor( public name: string, public fields: Binder[], public result: Syntax | undefined, span: Span) { super(span); } }
-export class InductiveS extends Syntax { constructor(public name: string, public parameters: Binder[], public familyType: Syntax, public constructors: ConstructorS[], span: Span) { super(span); } }
+export class DefinitionS extends Syntax { constructor(public name: string, public type: Syntax | undefined, public value: Syntax, span: Span, public nameSpan: Span = span) { super(span); } }
+export class ConstructorS extends Syntax {constructor( public name: string, public fields: Binder[], public result: Syntax | undefined, span: Span, public nameSpan: Span = span) { super(span); } }
+export class InductiveS extends Syntax { constructor(public name: string, public parameters: Binder[], public familyType: Syntax, public constructors: ConstructorS[], span: Span, public nameSpan: Span = span) { super(span); } }
 export class ModuleS extends Syntax { constructor(public decls: DeclarationS[], span: Span) { super(span); } }
 export type DeclarationS = DefinitionS | InductiveS;
 
@@ -204,7 +222,7 @@ export class Parser {
                 !Number.isInteger(info.precedence) ||
                 info.precedence < 0 ||
                 info.precedence >= APPLICATION_PRECEDENCE
-            ) { throw new Error(`Invalid precedence "${info.precedence}" for operator "${operator}"`); }
+            ) { throw new ParseError(`Invalid precedence "${info.precedence}" for operator "${operator}"`); }
             operators.set(operator, info);
         }
         this.operators = operators;
@@ -233,7 +251,7 @@ export class Parser {
         }
         this.expectText(":=");
         const value = this.parseExpr(0);
-        return new DefinitionS(name.text, type, value, combineSpans(keyword.span, value.span));
+        return new DefinitionS(name.text, type, value, combineSpans(keyword.span, value.span), name.span);
     }
     parseInductive(): InductiveS {
         const keyword = this.expectKeyword(Keyword.inductive);
@@ -265,7 +283,7 @@ export class Parser {
             const end = result?.span.end ?? fields.at(-1)?.span.end ?? constructorName.span.end;
             constructors.push(new ConstructorS(
                 constructorName.text, fields, result,
-                combineSpans(bar.span, {start: end, end})
+                combineSpans(bar.span, {start: end, end}), constructorName.span
             ));
             this.matchText(";");
         }
@@ -278,7 +296,8 @@ export class Parser {
             parameters,
             familyType,
             constructors,
-            combineSpans(keyword.span, lastConstructor.span)
+            combineSpans(keyword.span, lastConstructor.span),
+            name.span
         );
     }
     /** parse a single expression */
@@ -366,7 +385,7 @@ export class Parser {
         if(this.atText("(")) return this.parseLambdaBinderGroup("(", ")");
         else if(this.atText("{")) return this.parseLambdaBinderGroup("{", "}");
         const name = this.expectIdentifier();
-        return {name: name.text, implicit: false, span: name.span};
+        return {name: name.text, implicit: false, nameSpan: name.span, span: name.span};
     }
     parseLambdaBinderGroup(open: string, close: string): Binder {
         const openToken = this.expectText(open), name = this.expectIdentifier();
@@ -377,6 +396,7 @@ export class Parser {
             name: name.text,
             annotation,
             implicit: open == "{",
+            nameSpan: name.span,
             span: combineSpans(openToken.span, closeToken.span)
         };
     }
@@ -390,6 +410,7 @@ export class Parser {
             name: name.text,
             annotation,
             implicit: open == "{",
+            nameSpan: name.span,
             span: combineSpans(openToken.span, closeToken.span)
         };
     }
@@ -402,7 +423,7 @@ export class Parser {
         const value = this.parseExpr(0);
         this.expectText(";");
         const body = this.parseExpr(0);
-        return new LetS(name.text, annotation, value, body, combineSpans(keyword.span, body.span));
+        return new LetS(name.text, annotation, value, body, combineSpans(keyword.span, body.span), name.span);
     }
 
     // utilities
@@ -445,7 +466,7 @@ export class Parser {
         return this.advance();
     }
     expectKind(kind: TokenKind): Token {
-        if(this.peek().kind != kind) throw new Error(`Expected ${TokenKind[kind]}`);
+        if(this.peek().kind != kind) throw new ParseError(`Expected ${TokenKind[kind]}`, this.peek().span);
         return this.advance();
     }
     peek(distance = 0) { return this.tokens[Math.min(this.position + distance, this.tokens.length - 1)]!; }
@@ -456,7 +477,6 @@ export class Parser {
         return token;
     }
     error(message: string) {
-        const p = this.peek().span.start;
-        return new Error(`${message} at ${p.line}:${p.column}`);
+        return new ParseError(message, this.peek().span);
     }
 }
