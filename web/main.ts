@@ -1,5 +1,5 @@
 
-import { emptyScopes, resetMetaCounter, Scopes, Term } from "../kernel/term.js";
+import { emptyScopes, MetaContext, resetMetaCounter, Scopes, Term } from "../kernel/term.js";
 import { installPrelude } from "../prelude/install.js";
 import { Elaborator, ElaboratedModule, SourceAnnotation } from "../parser/elaborator.js";
 import { Parser } from "../parser/parser.js";
@@ -28,22 +28,16 @@ function createTooltip(messageText: string, isError = false) {
 function findIdentifier(view: EditorView, pos: number): { from: number; to: number } | undefined {
     const line = view.state.doc.lineAt(pos);
     let from = pos, to = pos;
-    while(from > line.from && /[\w.$']/.test(view.state.doc.sliceString(from - 1, from))) {
-        from--;
-    }
-    while(to < line.to && /[\w.$']/.test(view.state.doc.sliceString(to, to + 1))) {
-        to++;
-    }
+    // get rid of surrounding whitespace
+    while(from > line.from && /[\w.$']/.test(view.state.doc.sliceString(from - 1, from))) from--;
+    while(to < line.to && /[\w.$']/.test(view.state.doc.sliceString(to, to + 1))) to++;
     return from == to ? undefined : { from, to };
 }
 
 function findTypeAnnotation(from: number, to: number): SourceAnnotation | undefined {
     return sourceAnnotations.filter(({span}) =>
         span.start.progress <= from && span.end.progress >= to
-    ).sort((a, b) =>
-        (a.span.end.progress - a.span.start.progress) -
-        (b.span.end.progress - b.span.start.progress)
-    )[0];
+    ).sort((a, b) => (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress))[0];
 }
 
 const messageTooltip = hoverTooltip((view, pos) => {
@@ -61,11 +55,12 @@ const messageTooltip = hoverTooltip((view, pos) => {
     if(!annotation) return null;
     return {pos: identifier.from, end: identifier.to, above: true, create() {
         return {
-            dom: createTooltip(annotation.type.toString(), false)
+            dom: createTooltip(displayMetaContext ? displayMetaContext.formatTerm(annotation.type) : annotation.type.toString(), false)
         }}
     };
 }, { hoverTime: 1, hideOnChange: true });
 
+let displayMetaContext: MetaContext | undefined;
 const typeHoverMark = Decoration.mark({class: "cm-type-hover-highlight"});
 const typeHoverHighlight = EditorView.decorations.compute(
     [messageTooltip.active],
@@ -75,9 +70,7 @@ const typeHoverHighlight = EditorView.decorations.compute(
         for(const tooltip of activeTooltips) {
             const from = tooltip.pos;
             const to = tooltip.end ?? from;
-            if(diagnostics.some(diagnostic =>
-                diagnostic.from <= from && from < diagnostic.to
-            )) continue;
+            if(diagnostics.some(diagnostic => diagnostic.from <= from && from < diagnostic.to)) continue;
             // display the annotation
             const annotation = findTypeAnnotation(from, to);
             if(!annotation) continue;
@@ -134,10 +127,12 @@ function clearDiagnostics() {
     updateDiagnostics([]);
 }
 function showError(element: HTMLElement, error: unknown) {
-    element.textContent = error instanceof Error ? error.message : String(error);
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = displayMetaContext ? displayMetaContext.formatMetavariables(rawMessage) : rawMessage;
+    element.textContent = message;
     element.classList.add("error");
     const diagnostic = diagnosticFor(error);
-    updateDiagnostics(diagnostic ? [diagnostic] : []);
+    updateDiagnostics(diagnostic ? [{...diagnostic, message}] : []);
 }
 function showSuccess(element: HTMLElement, message: string) {
     element.textContent += message;
@@ -177,7 +172,7 @@ function verifyModule(module: ElaboratedModule, scopes: Scopes) {
         if (!actualType.isDefEq(declaration.type, scopes)) {
             throw new Error(`Kernel verification failed for "${declaration.name}": expected ${declaration.type.toString()}, got ${actualType.toString()}`);
         }
-        verified.push(`${declaration.name} : ${declaration.type.toString()}`);
+        verified.push(`${declaration.name} : ${scopes.mc.formatTerm(declaration.type)}`);
     }
     return verified;
 }
@@ -188,6 +183,7 @@ function compile() {
     parseResult.classList.remove("error");
     clearDiagnostics();
     resetMetaCounter();
+    displayMetaContext = undefined;
     const source = editor.state.doc.toString();
     // 1. Parsing
     let syntax;
@@ -206,6 +202,7 @@ function compile() {
         globals: prelude.globals,
         operators: prelude.operators
     });
+    displayMetaContext = elaborator.currentScopes.mc;
     try {
         elaboratedModule = elaborator.elaborateModule(syntax);
         sourceAnnotations = elaboratedModule.annotations;

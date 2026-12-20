@@ -113,7 +113,7 @@ export class InductiveClass extends Term {
     toString() {
         const args = [...this.parameters, ...this.indices];
         return args.length
-            ? `${this.definition.name.name} ${args.map(argument => argument.toString()).join(" ")}`
+            ? `${this.definition.name.name} ${args.map(argument => argument.toString().includes(" ") ? `(${argument.toString()})` : argument.toString()).join(" ")}`
             : this.definition.name.name;
     }
     type() { return new Universe(this.definition.universeLevel); }

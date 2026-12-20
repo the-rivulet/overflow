@@ -147,6 +147,7 @@ export class MetaContext {
     }
     get(id: symbol) { return this.map.get(id); }
     getDeclaration(id: symbol) { return this.declarations.get(id); }
+    getAllDeclarations(): Metavariable[] { return [...this.declarations.values()]; }
     dependsOn(start: symbol, target: symbol, visited = new Set<symbol>()): boolean {
         if(start == target) return true;
         if(visited.has(start)) return false;
@@ -222,6 +223,33 @@ export class MetaContext {
         }
         return [...found.values()];
     }
+    formatTerm(term: Term) {
+        const resolving = new Set<symbol>();
+        const mc = this;
+        function render(current: Term): string {
+            let result = current.toString();
+            for(const id of current.dependencies) {
+                const declaration = mc.getDeclaration(id);
+                const solution = mc.get(id);
+                if(declaration == undefined || solution == undefined || resolving.has(id)) continue;
+                resolving.add(id);
+                const replacement = render(solution);
+                resolving.delete(id);
+                result = declaration.replaceMetaToken(result, replacement);
+            }
+            return result;
+        }
+        return render(term);
+    }
+    formatMetavariables(text: string) {
+        let result = text;
+        const declarations = [...this.getAllDeclarations()].sort((a, b) => b.toString().length - a.toString().length);
+        for(const declaration of declarations) {
+            if(this.get(declaration.name.id) == undefined) continue;
+            result = declaration.replaceMetaToken(result, this.formatTerm(declaration));
+        }
+        return result;
+    }
 }
 /** sometimes the `MetaContext` needs to be reverted to its previous state after a partial assignment */
 interface MetaSnapshot {
@@ -245,7 +273,11 @@ export class Metavariable extends Term {
         this.freeVariables = new Set(this.expectedType.freeVariables);
     }
     toString() { return "?" + this.name.name; }
-    isDefEq(other: Term) { return other instanceof Metavariable && this.name.id == other.name.id; }
+    isDefEq(other: Term, scopes: Scopes) {
+        const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(left != this || right != other) return left.isDefEq(right, scopes);
+        else return right instanceof Metavariable && this.name.id == right.name.id;
+    }
     type() { return this.expectedType; }
     private solutionScopes(scopes: Scopes): Scopes | undefined {
         const declaration = scopes.mc.getDeclaration(this.name.id);
@@ -278,6 +310,10 @@ export class Metavariable extends Term {
     override whnf(scopes: Scopes): Term {
         const evaluated = this.evaluateIn(scopes);
         return evaluated == this ? this : evaluated.whnf(scopes);
+    }
+    replaceMetaToken(text: string, replacement: string): string {
+        const escaped = this.toString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return text.replace(new RegExp(`${escaped}(?![\\w])`, "g"), () => replacement);
     }
     static fresh(expectedType: Term, scopes: Scopes) {
         const meta = new Metavariable(new Name(`m${nextMetaId++}`), expectedType, scopes.tc, scopes.vc);
@@ -529,7 +565,7 @@ export class PiType extends Term {
     override unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof PiType)) return false;
         else if(!this.inType.unify(right.inType, scopes)) return false;
-        const fresh = new Variable(new Name("unifier"), this.inType);
+        const fresh = new Variable(this.binder, this.inType);
         const scopes2 = fresh.addTo(scopes);
         const leftCodomain = this.outType.onVariable(fresh, {...this.outType.scopes, mc: scopes.mc});
         const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
@@ -625,7 +661,7 @@ export class Pi extends Term {
     override unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof Pi)) return false;
         else if(!this.inType.unify(right.inType, scopes)) return false;
-        const fresh = new Variable(new Name("unifier"), this.inType);
+        const fresh = new Variable(this.binder, this.inType);
         const scopes2 = fresh.addTo(scopes);
         // get the closure for each environment
         const leftClosure = this.closure(scopes.vc), rightClosure = right.closure(scopes.vc);

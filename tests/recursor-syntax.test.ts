@@ -12,7 +12,7 @@ def plusZero := fn (v : Nat) => Nat.add v Nat.zero
 def motive := fn (x : Nat) => Eq Nat (plusZero x) x
 def caseZ := Eq.refl Nat.zero
 def succFunction := fn (s : Nat) => Nat.succ s
-def caseS := fn (p : Nat) (ih : Eq Nat (plusZero p) p) => Eq.congr succFunction (plusZero p) p ih
+def caseS := fn p ih => Eq.congr succFunction (plusZero p) p ih
 
 def succZeroRight := fn (n : Nat) => rec n : motive {
     Nat.zero => caseZ;

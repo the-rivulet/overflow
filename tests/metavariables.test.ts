@@ -175,3 +175,9 @@ test(
     () => (application.whnf(binding.scopes).isDefEq(binding.variable, binding.scopes))
 );
 
+it("treats solved metavariables as definitionally equal to their solutions", () => {
+    const meta = Metavariable.fresh(new Universe(1), scopesForUnification);
+    const solution = new Universe(0);
+    expect(meta.tryUnify(solution, scopesForUnification)).toBe(true);
+    expect(meta.isDefEq(solution, scopesForUnification)).toBe(true);
+});

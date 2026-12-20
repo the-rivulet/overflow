@@ -227,7 +227,7 @@ export class InductiveRec extends Term {
             const branch = this.cases.get(constructor.name.id)!;
             const expectedType = this.definition.constructorCaseType(constructor, this.parameters, this.motive, scopes);
             const actualType = branch.type(scopes).whnf(scopes);
-            if(!actualType.isDefEq(expectedType, scopes)) {
+            if(!actualType.tryUnify(expectedType, scopes)) {
                 throw new Error(`Eliminator case ${constructor.name.name} has type ${actualType.toString()}, expected ${expectedType.toString()}`);
             }
         }
