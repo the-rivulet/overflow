@@ -193,9 +193,11 @@ export class InductiveRec extends Term {
         this.freeVariables = metadata.freeVariables;
     }
     toString() {
-        const cases = this.definition.constructors.map(constructor => `${constructor.name.name} => ${this.cases.get(constructor.name.id)!.toString()}`).join(", ");
         const parameters = this.parameters.length ? ` ${this.parameters.map(x => x.toString()).join(" ")}` : "";
-        return `${this.definition.name.name}.rec${parameters} [${cases}] ${this.variable.toString()}`;
+        const cases = this.definition.constructors.map(constructor =>
+            `    | ${constructor.name.name} ⇒ ${this.cases.get(constructor.name.id)!.toString()}`
+        ).join("\n");
+        return `${this.definition.name.name}.rec${parameters} {\n${cases}\n} ${this.variable.toString()}`;
     }
     /** apply the motive to some dummy values to check it */
     private checkMotive(scopes: Scopes) {
@@ -353,7 +355,7 @@ export class InductiveRecExpr extends Expression {
     toString() {
         const renderedCases = this.definition.constructors.map(constructor => {
             const branch = this.cases.get(constructor.name.id);
-            return `${constructor.name.name} => ${branch?.toString() ?? "<missing>"}`;
+            return `${constructor.name.name} ⇒ ${branch?.toString() ?? "<missing>"}`;
         }).join(", ");
         return `${this.definition.name.name}.rec [${renderedCases}] ${this.variable.toString()}`;
     }

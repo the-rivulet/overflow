@@ -1,5 +1,6 @@
 
-import { emptyScopes, resetMetaCounter, type Scopes, type Term } from "../kernel/term.js";
+import { emptyScopes, resetMetaCounter, Scopes, Term } from "../kernel/term.js";
+import { installPrelude } from "../prelude/install.js";
 import { Elaborator, ElaboratedModule, SourceAnnotation } from "../parser/elaborator.js";
 import { Parser } from "../parser/parser.js";
 import { basicSetup } from "codemirror";
@@ -60,10 +61,7 @@ const messageTooltip = hoverTooltip((view, pos) => {
     if(!annotation) return null;
     return {pos: identifier.from, end: identifier.to, above: true, create() {
         return {
-            dom: createTooltip(
-                annotation.type.toString(),
-                false
-            )
+            dom: createTooltip(annotation.type.toString(), false)
         }}
     };
 }, { hoverTime: 1, hideOnChange: true });
@@ -179,7 +177,8 @@ function verifyModule(module: ElaboratedModule, scopes: Scopes) {
         if (!actualType.isDefEq(declaration.type, scopes)) {
             throw new Error(`Kernel verification failed for "${declaration.name}": expected ${declaration.type.toString()}, got ${actualType.toString()}`);
         }
-        verified.push(`${declaration.name} : ${declaration.type.toString()}`);
+        // try WHNF-ing it
+        verified.push(`${declaration.name} : ${declaration.type.normalize(scopes).toString()}`);
     }
     return verified;
 }
@@ -202,7 +201,12 @@ function compile() {
     }
     // 2. Elaboration
     let elaboratedModule: ElaboratedModule;
-    const elaborator = new Elaborator(emptyScopes());
+    // the "prelude" will be automatically imported
+    const prelude = installPrelude(emptyScopes());
+    const elaborator = new Elaborator(prelude.scopes, {
+        globals: prelude.globals,
+        operators: prelude.operators
+    });
     try {
         elaboratedModule = elaborator.elaborateModule(syntax);
         sourceAnnotations = elaboratedModule.annotations;

@@ -34,7 +34,20 @@ export class IdExpr extends Expression {
     check(scopes: Scopes) {
         const t = scopes.tc.get(this.variable.id);
         if(t == undefined) throw new Error(`Dereferencing ${this.variable.name} failed`);
-        return insertLeadingImplicitArguments(new Variable(this.variable, t), scopes);
+        return new Variable(this.variable, t);
+    }
+    override verify(scopes: Scopes, expectedType: Term) {
+        const declaredType = scopes.tc.get(this.variable.id);
+        if(declaredType == undefined) {
+            throw new Error(`Dereferencing ${this.variable.name} failed`);
+        }
+        const variable = new Variable(this.variable, declaredType);
+        if(variable.type(scopes).tryUnify(expectedType, scopes)) return variable;
+        // otherwise, try inserting implicits
+        const inserted = insertLeadingImplicitArguments(variable, scopes);
+        if(inserted.type(scopes).tryUnify(expectedType, scopes)) return inserted;
+        const actualType = inserted.type(scopes);
+        throw new Error(`Expected an expression of type ${expectedType.toString()}, but ${this.toString()}'s type was ${actualType.toString()}`);
     }
 }
 /** this helper "un-implicits" a function, inserting metavariables for its implicit arguments until there are none left */
@@ -106,7 +119,7 @@ export class PiExpr extends Expression {
     }
     toString() {
         const input = this.inType ? `${this.binder.name} : ${this.inType.toString()}` : this.binder.name;
-        return `${this.implicit ? "{" : "("}${input}${this.implicit ? ")" : "}"} => { ${this.body.toString()} }`;
+        return `${this.implicit ? "{" : "("}${input}${this.implicit ? ")" : "}"} ⇒ ${this.body.toString()}`;
     }
     check(scopes: Scopes) {
         // when no annotation is supplied, create an unknown small type

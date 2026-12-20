@@ -85,6 +85,13 @@ export class TypeContext {
     containsContext(other: TypeContext) {
         return [...other.ids()].every(id => this.has(id));
     }
+    overlayTypeContext(fallback: TypeContext): TypeContext {
+        if(this == fallback) return this;
+        return new TypeContext(
+            new Map(this.map),
+            this.parent ? this.parent.overlayTypeContext(fallback) : fallback
+        );
+    }
 }
 /** the value context stores variables and their assigned values (if those are known). yes, I realize that it
 looks exactly like `TypeContext`... trust me, they're different in some way, maybe. */
@@ -92,6 +99,13 @@ export class ValueContext {
     constructor(public map: Map<symbol, Term> = new Map(), public parent?: ValueContext) {}
     get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
     extend(id: symbol, value: Term) { return new ValueContext(new Map([[id, value]]), this); }
+    overlayValueContext(fallback: ValueContext): ValueContext {
+        if(this == fallback) return this;
+        return new ValueContext(
+            new Map(this.map),
+            this.parent ? this.parent.overlayValueContext(fallback) : fallback
+        );
+    }
 }
 /** the meta context stores metavariables' assigned values (if they have them). */
 export class MetaContext {
@@ -356,7 +370,7 @@ export class TypeClosure implements TermMetadata {
     }
     get dependencies() { return this.metadata.dependencies; }
     get freeVariables() { return this.metadata.freeVariables; }
-    toString() { return this.compute(this.scopes).toString(); }
+    toString() { return this.compute(this.getScopes(new Variable(this.binder, this.inType))).toString(); }
     getScopes(argument: Term, baseScopes = this.scopes): Scopes {
         return {
             ...baseScopes,
@@ -497,7 +511,7 @@ export class Pi extends Term {
     }
     get dependencies() { return this.ownDependencies; }
     get freeVariables() { return this.ownFreeVars; }
-    toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} => { ${this.body.toString()} }`; }
+    toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} ⇒ ${this.body.toString()}`; }
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof Pi && right instanceof Pi)) return false;
@@ -563,7 +577,7 @@ export class ClosedPi extends Pi {
             binder.id
         );
     }
-    override toString() { return `(${this.binder.name} : ${this.inType.toString()}) => { ${this.body.toString()} }`; }
+    override toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} ⇒ ${this.body.toString()}`; }
     override get dependencies() { return this.capturedMetadata.dependencies; }
     override get freeVariables() { return this.capturedMetadata.freeVariables; }
     override type(scopes: Scopes) {
@@ -612,7 +626,16 @@ export class Call extends Term {
         this.dependencies = new Set([...this.func.dependencies, ...this.arg.dependencies]);
         this.freeVariables = new Set([...this.func.freeVariables, ...this.arg.freeVariables]);
     }
-    toString() { return `(${this.func}) (${this.arg})`; }
+    toString() {
+        const args: Term[] = [];
+        let head: Term = this;
+        while(head instanceof Call) { args.unshift(head.arg); head = head.func; }
+        const renderedArgs = args.map(arg => {
+            const text = arg.toString();
+            return (arg instanceof Variable || arg instanceof Metavariable) ? text : `(${text})`;
+        });
+        return [head.toString(), ...renderedArgs].join(" ");
+    }
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(left instanceof Call && right instanceof Call) {
@@ -627,9 +650,16 @@ export class Call extends Term {
     }
     type(scopes: Scopes) {
         const functionType = this.func.type(scopes).whnf(scopes);
-        if(!(functionType instanceof PiType)) throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
-        const capturedScopes: Scopes = {...functionType.outType.scopes, mc: scopes.mc};
-        return functionType.outType.apply(this.arg.evaluateIn(scopes), capturedScopes);
+        if(!(functionType instanceof PiType)) {
+            throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
+        }
+        const captured = functionType.outType.scopes;
+        const applicationScopes: Scopes = {
+            tc: scopes.tc.overlayTypeContext(captured.tc),
+            vc: scopes.vc.overlayValueContext(captured.vc),
+            mc: scopes.mc
+        };
+        return functionType.outType.apply(this.arg.evaluateIn(scopes), applicationScopes);
     }
     override evaluate(vc: ValueContext) {
         const func = this.func.evaluate(vc);
