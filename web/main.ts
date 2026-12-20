@@ -41,13 +41,27 @@ function findTypeAnnotation(from: number, to: number): SourceAnnotation | undefi
         .sort((a, b) => (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress))[0];
 }
 
+function isOpenHole(hole: SourceHole): boolean {
+    return displayMetaContext?.findUnsolvedMetavariables(
+        [hole.metavariable]
+    ).length !== 0;
+}
+
 function findHoleAnnotation(pos: number): SourceHole | undefined {
-    return sourceHoles.filter(hole => hole.span.start.progress <= pos && pos < hole.span.end.progress)
-        .sort((a, b) => (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress))[0];
+    return sourceHoles.filter(hole =>
+        isOpenHole(hole) && hole.span.start.progress <= pos && pos < hole.span.end.progress
+    ).sort((a, b) =>
+        (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress)
+    )[0];
 }
 
 function displayType(type: Term): string {
     return displayMetaContext ? displayMetaContext.formatTerm(type) : type.toString();
+}
+
+function displayHole(hole: SourceHole): string {
+    const context = hole.context.map(({name, type}) => `${name} : ${displayType(type)}`);
+    return (context.length ? `[with ${context.join(", ")}] ` : "") + displayType(hole.metavariable.expectedType);
 }
 
 const messageTooltip = hoverTooltip((view, pos) => {
@@ -61,7 +75,7 @@ const messageTooltip = hoverTooltip((view, pos) => {
     if(hole) {
         const from = hole.span.start.progress, to = hole.span.end.progress;
         return {pos: from, end: to, above: true, create() {
-            return {dom: createTooltip(`Expected type: ${displayType(hole.expectedType)}`, false)};
+            return {dom: createTooltip(displayHole(hole), false)};
         }};
     }
     const identifier = findIdentifier(view, pos);
@@ -90,6 +104,13 @@ const typeHoverHighlight = EditorView.decorations.compute(
             if(diagnostics.some(diagnostic =>
                 diagnostic.from <= from && from < diagnostic.to
             )) continue;
+            const hole = findHoleAnnotation(from);
+            if(hole) {
+                const start = hole.span.start.progress;
+                const end = hole.span.end.progress;
+                if(start < end) ranges.push(typeHoverMark.range(start, end));
+                continue;
+            }
             // display the annotation
             const annotation = findTypeAnnotation(from, to);
             if(!annotation) continue;
@@ -107,7 +128,7 @@ const autoCompile = EditorView.updateListener.of(update => {
     clearTimeout(compileTimeout);
     compileTimeout = setTimeout(() => {
         compile();
-    });
+    }, 200);
 });
 
 const editor = new EditorView({
@@ -240,8 +261,9 @@ function compile() {
     // 3. Check
     try {
         const verified = verifyModule(elaboratedModule, elaboratedModule.scopes);
-        const holeSummary = sourceHoles.length
-            ? `\n\nOpen holes:\n` + sourceHoles.map(hole => `  ${hole.span.start.line}:${hole.span.start.column} : ${displayType(hole.expectedType)}`).join("\n")
+        const openHoles = sourceHoles.filter(isOpenHole);
+        const holeSummary = openHoles.length
+            ? `\n\nOpen holes:\n` + openHoles.map(hole => `  ${hole.span.start.line}:${hole.span.start.column} = ` + displayHole(hole)).join("\n")
             : "";
         showSuccess(
             parseResult,

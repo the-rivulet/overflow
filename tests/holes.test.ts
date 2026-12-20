@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { emptyScopes, PiType, Universe, Variable } from "../kernel/term.js";
+import { emptyScopes, Metavariable, PiType, Universe } from "../kernel/term.js";
 import { Elaborator } from "../parser/elaborator.js";
 import { DefinitionS, HoleS, Parser } from "../parser/parser.js";
 import { installPrelude } from "../prelude/install.js";
@@ -32,7 +32,8 @@ describe("holes", () => {
 
         const holes = result.holes;
         expect(holes).toHaveLength(2);
-        expect(holes.every(hole => hole.expectedType.isDefEq(natType, result.scopes))).toBe(true);
+        expect(holes.every(hole => hole.metavariable.expectedType.isDefEq(natType, result.scopes))).toBe(true);
+        expect(holes.every(hole => hole.metavariable instanceof Metavariable)).toBe(true);
         expect(holes[0]!.span.start.progress).toBeLessThan(holes[1]!.span.start.progress);
         // Holes are tracked separately, not as specially tagged annotations.
         expect(holes.every(hole => result.annotations.every(annotation =>
@@ -61,7 +62,7 @@ describe("holes", () => {
         const result = elaborator.elaborateModule(new Parser(source).parseFile());
         const holes = result.holes;
         expect(holes).toHaveLength(2);
-        expect(holes.every(hole => hole.expectedType.isDefEq(natType, result.scopes))).toBe(true);
+        expect(holes.every(hole => hole.metavariable.expectedType.isDefEq(natType, result.scopes))).toBe(true);
     });
 
     it("lets later constraints determine an initially unknown hole type", () => {
@@ -74,8 +75,8 @@ describe("holes", () => {
             new Parser("def todo := ?; def use : Nat := todo").parseFile()
         );
         const hole = result.holes[0]!;
-        expect(hole.expectedType.isDefEq(natType, result.scopes)).toBe(true);
-        expect(result.scopes.mc.formatTerm(hole.expectedType)).toBe("Nat");
+        expect(hole.metavariable.expectedType.isDefEq(natType, result.scopes)).toBe(true);
+        expect(result.scopes.mc.formatTerm(hole.metavariable.expectedType)).toBe("Nat");
     });
 
 
@@ -98,7 +99,7 @@ describe("holes", () => {
         expect(result.definitions.has("declaredTypeUse")).toBe(true);
         expect(result.definitions.has("letUnknownType")).toBe(true);
         expect(result.holes).toHaveLength(3);
-        expect(result.holes.every(hole => hole.expectedType instanceof Universe)).toBe(true);
+        expect(result.holes.every(hole => hole.metavariable.expectedType instanceof Universe)).toBe(true);
         expect(result.scopes.mc.formatTerm(result.definitions.get("identityOnUnknown")!.type))
             .toContain("Nat");
         expect(result.definitions.get("declaredUnknownType")!.type.isDefEq(natType, result.scopes)).toBe(true);
@@ -118,7 +119,7 @@ describe("holes", () => {
 
         expect(result.definitions.has("useUnknown")).toBe(true);
         expect(result.holes).toHaveLength(1);
-        const placeholderType = result.holes[0]!.expectedType;
+        const placeholderType = result.holes[0]!.metavariable.expectedType;
         expect(placeholderType.whnf(result.scopes)).toBeInstanceOf(PiType);
         expect(result.scopes.mc.formatTerm(result.definitions.get("applyUnknown")!.type))
             .toContain("Nat");
@@ -146,6 +147,20 @@ describe("holes", () => {
         expect(result.holes).toHaveLength(3);
     });
 
+    it("captures the local context of each goal", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const result = elaborator.elaborateModule(new Parser(
+            "def partial : (n : Nat) -> Nat := fn n => ?"
+        ).parseFile());
+        expect(result.holes).toHaveLength(1);
+        expect(result.holes[0]!.context.map(entry => entry.name)).toContain("n");
+        expect(result.holes[0]!.context.find(entry => entry.name === "n")!.type.isDefEq(natType, result.scopes)).toBe(true);
+    });
+
     it("can infer a placeholder type when no expected type is available", () => {
         const prelude = installPrelude(emptyScopes());
         const elaborator = new Elaborator(prelude.scopes, {
@@ -154,7 +169,8 @@ describe("holes", () => {
         });
         const result = elaborator.elaborateModule(new Parser("def todo := ?; def after : Nat := Nat.zero").parseFile());
         const todo = result.definitions.get("todo")!;
-        expect(todo.value).toBeInstanceOf(Variable);
+        expect(todo.value).toBeInstanceOf(Metavariable);
+        expect(result.holes[0]!.metavariable).toBe(todo.value);
         expect(result.definitions.has("after")).toBe(true);
         expect(result.scopes.mc.formatTerm(todo.type)).toMatch(/^\?m\d+$/);
     });

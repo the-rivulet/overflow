@@ -1,7 +1,7 @@
 import { ConstructorDefinition, InductiveDefinition } from "../inductive/inductive.js";
 import { InductiveRecExpr } from "../inductive/recursor.js";
 import { CallExpr, Expression, HoleExpr, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
-import { installConstant, Let, Name, Pi, PiType, Scopes, Term, Universe, Variable } from "../kernel/term.js";
+import { Constant, installConstant, Let, Metavariable, Name, Pi, PiType, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
 import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS, HoleS } from "./parser.js";
 
 type Names = ReadonlyMap<string, Name>;
@@ -41,7 +41,10 @@ export interface SourceAnnotation {
 }
 export interface SourceHole {
     span: Span;
-    expectedType: Term;
+    /** the actual unknown term inserted into the elaborated program */
+    metavariable: Metavariable;
+    /** local variables available at this goal, in outer-to-inner order */
+    context: { name: string; type: Term }[];
 }
 export interface ElaboratedModule {
     scopes: Scopes;
@@ -100,22 +103,45 @@ class SourceHoleExpression extends Expression {
     ) { super(); }
 
     toString() { return this.inner.toString(); }
-    recordAfterCheck(term: Term, scopes: Scopes) {
-        this.record({span: this.span, expectedType: term.type(scopes)});
+    recordAfterCheck(term: Term) {
+        if(!(term instanceof Metavariable)) {
+            throw new Error("A source hole must elaborate to a metavariable");
+        }
+        const context = new Map<symbol, Variable>();
+        const frames: ValueContext[] = [];
+        for(let frame: ValueContext | undefined = term.localVC; frame != undefined; frame = frame.parent) {
+            frames.push(frame);
+        }
+        for(const frame of frames.reverse()) {
+            for(const [id, value] of frame.map) {
+                if(value instanceof Variable && !(value instanceof Constant)) context.set(id, value);
+                else context.delete(id);
+            }
+        }
+        const entries: { name: string; type: Term }[] = [];
+        for(const [id, variable] of context) {
+            const type = term.localTC.get(id);
+            if(type != undefined) entries.push({name: variable.name.name, type});
+        }
+        this.record({
+            span: this.span,
+            metavariable: term,
+            context: entries
+        });
     }
     check(scopes: Scopes): Term {
         const term = this.inner.check(scopes);
-        this.recordAfterCheck(term, scopes);
+        this.recordAfterCheck(term);
         return term;
     }
     override checkType(scopes: Scopes): Term {
         const term = this.inner.checkType(scopes);
-        this.recordAfterCheck(term, scopes);
+        this.recordAfterCheck(term);
         return term;
     }
     override verify(scopes: Scopes, expectedType: Term): Term {
         const term = this.inner.verify(scopes, expectedType);
-        this.recordAfterCheck(term, scopes);
+        this.recordAfterCheck(term);
         return term;
     }
 }

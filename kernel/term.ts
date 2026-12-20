@@ -39,8 +39,11 @@ export abstract class Term {
     back if it doesn't work, or use `tryUnify()` instead */
     unify(other: Term, scopes: Scopes): boolean {
         const left = this.whnf(scopes), right = other.whnf(scopes);
+        if(left == right) return true;
+        // optimizing a common case (`isDefEq` is expensive on `PiType`)
+        if(left instanceof PiType && right instanceof PiType) return left.unifyInner(right, scopes);
         // if they're already definitionally equal, no work is necessary
-        if(left == right || left.isDefEq(right, scopes)) return true;
+        if(left.isDefEq(right, scopes)) return true;
         // metavariables are weird so they get their own section.
         if(left instanceof Metavariable && right instanceof Metavariable && left.name.id == right.name.id) return true;
         if(left instanceof Metavariable && scopes.mc.assign(left, right)) return true;
@@ -141,6 +144,7 @@ export class MetaContext {
     private map = new Map<symbol, Term>();
     private dependencies = new Map<symbol, Set<symbol>>();
     private declarations = new Map<symbol, Metavariable>();
+    variableAliases = new Map<symbol, {fresh: Variable; originals: Variable[]}>();
     register(meta: Metavariable) {
         const id = meta.name.id;
         if(this.declarations.has(id)) throw new Error(`Metavariable ${meta.toString()} is already registered`);
@@ -176,12 +180,47 @@ export class MetaContext {
         const expectedType = meta.expectedType.evaluate(meta.localVC);
         return actualType.isDefEq(expectedType, localScopes);
     }
+    /** temporarily record aliases for given variables */
+    withVariableAliases<T>(fresh: Variable, originals: readonly Variable[], action: () => T): T {
+        const id = fresh.name.id;
+        const previous = this.variableAliases.get(id);
+        const unique = [...new Map(originals.map(variable => [variable.name.id, variable])).values()];
+        this.variableAliases.set(id, {fresh, originals: unique});
+        try {
+            return action();
+        } finally {
+            if(previous == undefined) this.variableAliases.delete(id);
+            else this.variableAliases.set(id, previous);
+        }
+    }
     /** commits a new assignment if it is valid, returns `false` if not */
     assign(meta: Metavariable, solution: Term) {
         const id = meta.name.id;
-        if(!this.canAssign(meta, solution)) { return false; }
-        this.map.set(id, solution);
-        this.dependencies.set(id, new Set(solution.dependencies));
+        let candidate = solution;
+        for(const {fresh, originals} of this.variableAliases.values()) {
+            if(!candidate.freeVariables.has(fresh.name.id)) continue;
+            const available = originals.filter(variable => meta.localTC.has(variable.name.id));
+            const alreadyMapped = available.filter(variable => {
+                const value = meta.localVC.get(variable.name.id);
+                return value instanceof Variable && value.name.id == fresh.name.id;
+            });
+            // there must be exactly one possibility for assigning to work
+            const original = alreadyMapped.length == 1
+                ? alreadyMapped[0]
+                : available.length == 1 ? available[0] : undefined;
+            if(original == undefined) continue;
+            const replacement = new Variable(original.name, original.declaredType);
+            const localScopes: Scopes = {
+                tc: meta.localTC,
+                vc: new ValueContext(new Map([[fresh.name.id, replacement]]), meta.localVC),
+                mc: this
+            };
+            candidate = candidate.evaluateIn(localScopes);
+        }
+
+        if(!this.canAssign(meta, candidate)) return false;
+        this.map.set(id, candidate);
+        this.dependencies.set(id, new Set(candidate.dependencies));
         return true;
     }
     /** save a copy of this `MetaContext` to be restored later in case of failure */
@@ -302,7 +341,21 @@ export class Metavariable extends Term {
                 if(!definitions.has(id)) definitions.set(id, definition);
             }
         }
-        return {...scopes, tc: declaration.localTC, vc: new ValueContext(values, undefined, definitions)};
+        let localTC = declaration.localTC;
+        for(const {fresh, originals} of scopes.mc.variableAliases.values()) {
+            const available = originals.filter(variable => declaration.localTC.has(variable.name.id));
+            const alreadyMapped = available.filter(variable => {
+                const value = declaration.localVC.get(variable.name.id);
+                return value instanceof Variable && value.name.id == fresh.name.id;
+            });
+            const original = alreadyMapped.length == 1
+                ? alreadyMapped[0]
+                : available.length == 1 ? available[0] : undefined;
+            if(original == undefined) continue;
+            values.set(original.name.id, fresh);
+            localTC = localTC.extend(fresh.name.id, original.declaredType);
+        }
+        return {...scopes, tc: localTC, vc: new ValueContext(values, undefined, definitions)};
     }
     override evaluateIn(scopes: Scopes): Term {
         const solution = scopes.mc.get(this.name.id);
@@ -524,10 +577,23 @@ export class PiType extends Term {
     isDefEq(other: Term, scopes: Scopes) {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof PiType && right instanceof PiType)) return false;
-        if(!left.inType.isDefEq(right.inType, scopes)) return false;
-        const fresh = new Variable(new Name(`_${left.binder.name}`), left.inType);
-        const leftCodomain = left.outType.onVariable(fresh, {...left.outType.scopes, mc: scopes.mc});
-        const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
+        if(left.implicit != right.implicit) return false;
+        const leftDomain = left.inType.evaluateIn({...left.outType.scopes, mc: scopes.mc});
+        const rightDomain = right.inType.evaluateIn({...right.outType.scopes, mc: scopes.mc});
+        if(!leftDomain.isDefEq(rightDomain, scopes)) return false;
+        const fresh = new Variable(new Name(`_${left.binder.name}`), leftDomain);
+        const leftOutType = new TypeClosure(
+            left.binder, leftDomain,
+            innerScopes => left.outType.compute(innerScopes).evaluateIn(innerScopes),
+            left.outType.scopes, left.outType
+        );
+        const rightOutType = new TypeClosure(
+            right.binder, rightDomain,
+            innerScopes => right.outType.compute(innerScopes).evaluateIn(innerScopes),
+            right.outType.scopes, right.outType
+        );
+        const leftCodomain = leftOutType.onVariable(fresh, {...leftOutType.scopes, mc: scopes.mc});
+        const rightCodomain = rightOutType.onVariable(fresh, {...rightOutType.scopes, mc: scopes.mc});
         const scopes2 = fresh.addTo(scopes);
         return leftCodomain.isDefEq(rightCodomain, scopes2);
     }
@@ -566,12 +632,29 @@ export class PiType extends Term {
     }
     override unifyInner(right: Term, scopes: Scopes) {
         if(!(right instanceof PiType)) return false;
-        else if(!this.inType.unify(right.inType, scopes)) return false;
-        const fresh = new Variable(this.binder, this.inType);
+        if(this.implicit != right.implicit) return false;
+        const leftDomain = this.inType.evaluateIn({...this.outType.scopes, mc: scopes.mc});
+        const rightDomain = right.inType.evaluateIn({...right.outType.scopes, mc: scopes.mc});
+        if(!leftDomain.unify(rightDomain, scopes)) return false;
+        const fresh = new Variable(new Name("unifier"), leftDomain);
         const scopes2 = fresh.addTo(scopes);
-        const leftCodomain = this.outType.onVariable(fresh, {...this.outType.scopes, mc: scopes.mc});
-        const rightCodomain = right.outType.onVariable(fresh, {...right.outType.scopes, mc: scopes.mc});
-        return leftCodomain.unify(rightCodomain, scopes2);
+        const leftOutType = new TypeClosure(
+            this.binder, leftDomain,
+            innerScopes => this.outType.compute(innerScopes).evaluateIn(innerScopes),
+            this.outType.scopes, this.outType
+        );
+        const rightOutType = new TypeClosure(
+            right.binder, rightDomain,
+            innerScopes => right.outType.compute(innerScopes).evaluateIn(innerScopes),
+            right.outType.scopes, right.outType
+        );
+        const leftCodomain = leftOutType.onVariable(fresh, {...leftOutType.scopes, mc: scopes.mc});
+        const rightCodomain = rightOutType.onVariable(fresh, {...rightOutType.scopes, mc: scopes.mc});
+        const leftBinder = new Variable(this.binder, leftDomain);
+        const rightBinder = new Variable(right.binder, rightDomain);
+        return scopes.mc.withVariableAliases(fresh, [leftBinder, rightBinder], () =>
+            leftCodomain.unify(rightCodomain, scopes2)
+        );
     }
 }
 /** ...and once they're `evaluate`d, they capture their context */
@@ -592,14 +675,46 @@ export class ClosedPiType extends PiType {
         return this.universeSort({...scopes, ...this.myScopes, mc: scopes.mc});
     }
     override evaluate() { return this; }
-    override evaluateIn() { return this; }
-    override normalize(scopes: Scopes) {
-        const baseScopes = {...scopes, ...this.myScopes, mc: scopes.mc};
+    override evaluateIn(scopes: Scopes) {
+        // if a free variable has a different value, add its new value to the scope
+        const hasSubstitution = [...this.freeVariables].some(id => {
+            const replacement = scopes.vc.get(id);
+            if(!(replacement instanceof Variable)) return false;
+            const captured = this.myScopes.vc.get(id);
+            const differsFromCapture = replacement != captured && !(
+                captured instanceof Variable && replacement.name.id == captured.name.id
+            );
+            if(!differsFromCapture) return false;
+            return [...scopes.mc.variableAliases.values()].some(({fresh, originals}) =>
+                fresh.name.id == replacement.name.id &&
+                originals.some(original => original.name.id == id)
+            );
+        });
+        if(!hasSubstitution) return this;
+        const rebasedScopes: Scopes = {
+            tc: scopes.tc.overlayTypeContext(this.myScopes.tc),
+            vc: scopes.vc.overlayValueContext(this.myScopes.vc),
+            mc: scopes.mc
+        };
+        const rebasedInput = this.inType.evaluateIn(rebasedScopes);
+        const rebasedOutput = new TypeClosure(
+            this.binder,
+            rebasedInput,
+            innerScopes => this.outType.compute(innerScopes).evaluateIn(innerScopes),
+            rebasedScopes,
+            this.outType
+        );
+        return new ClosedPiType(this.binder, rebasedInput, rebasedOutput, rebasedScopes, this.implicit);
+    }
+    override normalize(scopes: Scopes): PiType {
+        const rebased = this.evaluateIn(scopes);
+        if(rebased !== this) return rebased.normalize(scopes);
+        const baseScopes = {...this.myScopes, mc: scopes.mc};
         const normalizedInput = this.inType.normalize(baseScopes);
         const normalizedOutput = new TypeClosure(
             this.binder,
             normalizedInput,
-            innerScopes => this.outType.compute(innerScopes).normalize(innerScopes),
+            innerScopes => this.outType.compute(innerScopes).evaluateIn(innerScopes).normalize(innerScopes),
             baseScopes,
             this.outType
         );
@@ -922,7 +1037,7 @@ export class Let extends Term {
         };
         const bodyType = this.body.type(bodyScopes).evaluateIn(bodyScopes);
         if(this.hasPendingLocalMetavariable(bodyType, scopes)) {
-            return new Let(this.binder, value, valueType, bodyType);
+            return new Let(this.binder, valueType, value, bodyType);
         }
         return bodyType;
     }
@@ -942,7 +1057,7 @@ export class Let extends Term {
         const body = this.body.evaluateIn(bodyScopes);
         if(this.hasPendingLocalMetavariable(body, scopes)) {
             if(value == this.value && valueType == this.valueType && body == this.body) return this;
-            else return new Let(this.binder, value, valueType, body);
+            else return new Let(this.binder, valueType, value, body);
         }
         return body;
     }
@@ -958,6 +1073,6 @@ export class Let extends Term {
         };
         const body = this.body.normalize(bodyScopes);
         if(value == this.value && type == this.valueType && body == this.body) return this;
-        else return new Let(this.binder, value, type, body);
+        else return new Let(this.binder, type, value, body);
     }
 }

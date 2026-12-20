@@ -39,22 +39,20 @@ export class UniverseExpr extends Expression {
 /** oops I dropped my expression in a hole */
 export class HoleExpr extends Expression {
     toString() { return "?"; }
-    private makePlaceholder(scopes: Scopes, expectedType: Term) {
-        const type = expectedType.evaluateIn(scopes);
-        if(type.whnf(scopes) instanceof Universe) {
-            return Metavariable.fresh(type, scopes);
-        }
-        return new Variable(new Name(`hole`), type);
+    makeGoal(scopes: Scopes, expectedType: Term) {
+        return Metavariable.fresh(expectedType.evaluateIn(scopes), scopes);
     }
     check(scopes: Scopes) {
+        // with no expected type, infer one and let subsequent constraints refine it.
         const inferredType = Metavariable.fresh(new Universe(0), scopes);
-        return this.makePlaceholder(scopes, inferredType);
+        return this.makeGoal(scopes, inferredType);
     }
     override checkType(scopes: Scopes) {
-        return Metavariable.fresh(new Universe(0), scopes);
+        // a hole in a type position denotes an unknown type
+        return this.makeGoal(scopes, new Universe(0));
     }
     override verify(scopes: Scopes, expectedType: Term) {
-        return this.makePlaceholder(scopes, expectedType);
+        return this.makeGoal(scopes, expectedType);
     }
 }
 

@@ -46,6 +46,142 @@ describe("source-level recursors", () => {
         expect(reducedProof.type(result.scopes).isDefEq(expectedType, result.scopes)).toBe(true);
     });
 
+    // going to use this commutativity proof as an example for a few tests
+    it("infers dependent induction-hypothesis types for unannotated branch lambdas", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const generalizedCommutativity = `
+            def addSuccRightMotive := fn n => (m : Nat) ->
+                Eq Nat (n + Nat.succ m) (Nat.succ (n + m))
+            def addSuccRight
+                : (n : Nat) -> (m : Nat) -> Eq Nat (n + Nat.succ m) (Nat.succ (n + m))
+                := fn (n : Nat) => rec n : addSuccRightMotive {
+                Nat.zero => fn m => Eq.refl (Nat.succ m);
+                Nat.succ => fn p ih m =>
+                    Eq.congr Nat.succ (p + Nat.succ m) (Nat.succ (p + m)) (ih m)
+            }
+            def addCommutMotive := fn n => (m : Nat) ->
+                Eq Nat (n + m) (m + n)
+            def addCommut
+                : (n : Nat) -> (m : Nat) -> Eq Nat (n + m) (m + n)
+                := fn (n : Nat) => rec n : addCommutMotive {
+                Nat.zero => fn m =>
+                    Eq.symm (m + Nat.zero) m (Nat.addZeroRight m);
+                Nat.succ => fn p ih m => Eq.trans
+                    (Nat.succ (p + m))
+                    (Nat.succ (m + p))
+                    (m + Nat.succ p)
+                    (Eq.congr Nat.succ (p + m) (m + p) (ih m))
+                    (Eq.symm (m + Nat.succ p) (Nat.succ (m + p)) (addSuccRight m p))
+            }
+        `;
+        const result = elaborator.elaborateModule(new Parser(generalizedCommutativity).parseFile());
+        expect(result.definitions.has("addSuccRight")).toBe(true);
+        expect(result.definitions.has("addCommut")).toBe(true);
+        expect(result.holes).toHaveLength(0);
+        for(const name of ["addSuccRight", "addCommut"]) {
+            const declaration = result.definitions.get(name)!;
+            expect(declaration.value.type(result.scopes).isDefEq(declaration.type, result.scopes)).toBe(true);
+        }
+        const declarations = [...result.definitions.values()].flatMap(definition => [
+            definition.type,
+            definition.value
+        ]);
+        expect(result.scopes.mc.findUnsolvedMetavariables(declarations)).toHaveLength(0);
+    });
+
+    it("solves the inferred holes in a partially written commutativity proof", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const partialCommutativity = `
+            def addSuccRightMotive := fn n => (m : Nat) ->
+                Eq? (n + Nat.succ m) (Nat.succ (n + m))
+            def addSuccRight := fn (n : Nat) => rec n : addSuccRightMotive {
+                Nat.zero => fn m => Eq.refl?;
+                Nat.succ => fn p ih m => Eq.congr Nat.succ?? (ih?)
+            }
+            def addCommutMotive := fn n => (m : Nat) -> Eq? (n + m) (m + n)
+            def addCommut := fn (n : Nat) => rec n : addCommutMotive {
+                Nat.zero => fn m => Eq.symm?? (Nat.addZeroRight?);
+                Nat.succ => fn p ih m => Eq.trans???
+                    (Eq.congr Nat.succ?? (ih?))
+                    (Eq.symm?? (addSuccRight??))
+            }
+        `;
+        const result = elaborator.elaborateModule(new Parser(partialCommutativity).parseFile());
+        expect(result.definitions.has("addSuccRight")).toBe(true);
+        expect(result.definitions.has("addCommut")).toBe(true);
+        expect(result.holes.length).toBeGreaterThan(0);
+
+        const declarations = [...result.definitions.values()].flatMap(definition => [
+            definition.type,
+            definition.value
+        ]);
+        const allGoals = [...declarations, ...result.holes.map(hole => hole.metavariable)];
+        expect(result.scopes.mc.findUnsolvedMetavariables(allGoals)).toHaveLength(0);
+    });
+
+    it("compares dependent function codomains without capturing variables from recursive applications", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const reflexiveMotive = `
+            def reflexiveMotive := fn (x : Nat) => (y : Nat) ->
+                Eq Nat (Nat.zero + y) (Nat.zero + y)
+            def byRecursor := fn (n : Nat) => rec n : reflexiveMotive {
+                Nat.zero => Eq.refl;
+                Nat.succ => ?
+            }
+        `;
+        const result = elaborator.elaborateModule(new Parser(reflexiveMotive).parseFile());
+        expect(result.definitions.has("byRecursor")).toBe(true);
+        expect(result.holes).toHaveLength(1);
+    });
+
+    it("accepts a non-reflexive zero case proved using Nat.addZeroRight", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const commutativity = `
+            def motive := fn (x : Nat) => (y : Nat) -> Eq Nat (x + y) (y + x)
+            def addCommut := fn (n : Nat) => rec n : motive {
+                Nat.zero => fn (y : Nat) => Eq.symm (y + Nat.zero) y (Nat.addZeroRight y);
+                Nat.succ => ?
+            }
+        `;
+        const result = elaborator.elaborateModule(new Parser(commutativity).parseFile());
+        expect(result.definitions.has("addCommut")).toBe(true);
+        expect(result.holes).toHaveLength(1);
+    });
+
+    it("reports a real case type mismatch instead of overflowing while comparing dependent functions", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const invalidCase = `
+            def commutativityMotive := fn (x : Nat) => (y : Nat) ->
+                Eq Nat (x + y) (y + x)
+            def invalidCommutativity := fn (n : Nat) => rec n : commutativityMotive {
+                Nat.zero => Eq.refl;
+                Nat.succ => ?
+            }
+        `;
+        expect(() => elaborator.elaborateModule(new Parser(invalidCase).parseFile()))
+            .toThrow(/Expected an expression of type/);
+    });
+
     it("rejects duplicate constructor branches", () => {
         const prelude = installPrelude(emptyScopes());
         const elaborator = new Elaborator(prelude.scopes, {
