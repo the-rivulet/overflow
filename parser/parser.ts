@@ -77,7 +77,7 @@ export class Lexer {
             }
         }
         // single-character punctuation
-        if("(){}[],:;.".includes(character)) {
+        if("(){}[],:;.?".includes(character)) {
             this.advance();
             return this.makeToken(TokenKind.punctuation, character, start);
         }
@@ -191,6 +191,7 @@ export interface Binder {
 }
 export abstract class Syntax { constructor(public span: Span) {} }
 export class NameS extends Syntax { constructor(public name: string, span: Span) { super(span); } }
+export class HoleS extends Syntax { constructor(span: Span) { super(span); } }
 export class UniverseS extends Syntax { constructor(public level: number, span: Span) { super(span); } }
 export class CallS extends Syntax { constructor(public func: Syntax, public arg: Syntax, span: Span) { super(span); } }
 export class PiS extends Syntax { constructor(public binder: Binder, public body: Syntax, span: Span) { super(span); } }
@@ -341,6 +342,7 @@ export class Parser {
     // utilities for parsing particular things
     parsePrefix(): Syntax {
         const token = this.peek();
+        if(this.matchText("?")) return new HoleS(token.span);
         if(token.kind == TokenKind.identifier) {
             this.advance();
             return new NameS(token.text, token.span);
@@ -467,9 +469,8 @@ export class Parser {
     }
     startsExpression(token: Token) {
         if(token.kind == TokenKind.identifier) return true;
-        else if(token.kind == TokenKind.keyword) {
-            return ([Keyword.universe, Keyword.function, Keyword.let, Keyword.recursor] as string[]).includes(token.text);
-        } else if(token.text == "(") return true;
+        else if(token.kind == TokenKind.keyword) return ([Keyword.universe, Keyword.function, Keyword.let, Keyword.recursor] as string[]).includes(token.text);
+        else if(token.text == "(" || token.text == "?") return true;
         else if(token.text == "{") return this.looksLikeTypedBinder("{");
         else return false;
     }

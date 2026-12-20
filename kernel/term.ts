@@ -45,6 +45,8 @@ export abstract class Term {
         if(left instanceof Metavariable && right instanceof Metavariable && left.name.id == right.name.id) return true;
         if(left instanceof Metavariable && scopes.mc.assign(left, right)) return true;
         if(right instanceof Metavariable && scopes.mc.assign(right, left)) return true;
+        if(left instanceof Call && left.tryUnifyMetaApplication(right, scopes)) return true;
+        if(right instanceof Call && right.tryUnifyMetaApplication(left, scopes)) return true;
         // otherwise, call this term's specialized `unifyInner`
         return left.unifyInner(right, scopes);
     }
@@ -803,6 +805,50 @@ export class Call extends Term {
         const head = this.whnf(scopes);
         if(head instanceof Call) return new Call(head.func.normalize(scopes), head.arg.normalize(scopes));
         else return head.normalize(scopes);
+    }
+    /** attempt to resolve calling a metavariable  */
+    tryUnifyMetaApplication(other: Term, scopes: Scopes): boolean {
+        return scopes.mc.transaction(() => {
+            const args: Term[] = [];
+            let head: Term = this;
+            while(head instanceof Call) {
+                args.unshift(head.arg);
+                head = head.func;
+            }
+            head = head.whnf(scopes);
+            if(!(head instanceof Metavariable) || scopes.mc.get(head.name.id) != undefined || args.length == 0) {
+                return false;
+            }
+            if(!args.every((argument): argument is Variable => argument instanceof Variable)) {
+                return false;
+            }
+            const variableArgumentIds = args
+                .filter(argument => !(argument instanceof Constant))
+                .map(argument => argument.name.id);
+            if(new Set(variableArgumentIds).size != variableArgumentIds.length) return false;
+            const metaScopes: Scopes = {
+                tc: head.localTC,
+                vc: head.localVC,
+                mc: scopes.mc
+            };
+            let functionType = head.expectedType.evaluateIn(metaScopes).whnf(metaScopes);
+            const binders: {name: Name; domain: Term; implicit: boolean}[] = [];
+            for(let i = 0; i < args.length; i++) {
+                const argument = args[i]!;
+                if(!(functionType instanceof PiType)) return false;
+                const domain = functionType.inType.evaluateIn(metaScopes);
+                if(!argument.type(scopes).tryUnify(domain, scopes)) return false;
+                const binderName = argument instanceof Constant ? new Name(`_arg${i}`) : argument.name;
+                binders.push({name: binderName, domain, implicit: functionType.implicit});
+                functionType = functionType.outType.apply(argument, metaScopes).whnf(metaScopes);
+            }
+            let solution = other;
+            for(let i = binders.length - 1; i >= 0; i--) {
+                const binder = binders[i]!;
+                solution = new Pi(binder.name, binder.domain, solution, binder.implicit);
+            }
+            return scopes.mc.assign(head, solution);
+        });
     }
     override unifyInner(right: Term, scopes: Scopes) {
         return right instanceof Call && this.func.unify(right.func, scopes) && this.arg.unify(right.arg, scopes);

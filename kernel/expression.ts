@@ -14,6 +14,15 @@ export abstract class Expression {
             throw new Error(`Expected an expression of type ${expectedType.toString()}, but ${this.toString()}'s type was ${actualType.toString()}`);
         } else return checked;
     }
+    /** `check`, then ensure that this is a type (its type is Universe) */
+    checkType(scopes: Scopes): Term {
+        const term = this.check(scopes);
+        const sort = term.type(scopes).whnf(scopes);
+        if(!(sort instanceof Universe)) {
+            throw new Error(`Expected a type, but ${this.toString()} had sort ${sort.toString()}`);
+        }
+        return term;
+    }
     /** convenience for .check(s).evaluateIn(s) */
     evaluateIn(scopes: Scopes) {
         return this.check(scopes).evaluateIn(scopes);
@@ -25,6 +34,28 @@ export class UniverseExpr extends Expression {
     constructor(public level = 0) { super(); }
     toString() { return "Type " + this.level; }
     check() { return new Universe(this.level); }
+}
+
+/** oops I dropped my expression in a hole */
+export class HoleExpr extends Expression {
+    toString() { return "?"; }
+    private makePlaceholder(scopes: Scopes, expectedType: Term) {
+        const type = expectedType.evaluateIn(scopes);
+        if(type.whnf(scopes) instanceof Universe) {
+            return Metavariable.fresh(type, scopes);
+        }
+        return new Variable(new Name(`hole`), type);
+    }
+    check(scopes: Scopes) {
+        const inferredType = Metavariable.fresh(new Universe(0), scopes);
+        return this.makePlaceholder(scopes, inferredType);
+    }
+    override checkType(scopes: Scopes) {
+        return Metavariable.fresh(new Universe(0), scopes);
+    }
+    override verify(scopes: Scopes, expectedType: Term) {
+        return this.makePlaceholder(scopes, expectedType);
+    }
 }
 
 /** an expression for referencing a variable. */
@@ -73,11 +104,7 @@ export class PiTypeExpr extends Expression {
     constructor(public binder: Name, public inType: Expression, public outType: Expression, public implicit = false) { super(); }
     toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} → ${this.outType.toString()}`; }
     check(scopes: Scopes) {
-        const inType = this.inType.check(scopes).evaluateIn(scopes);
-        const inputSort = inType.type(scopes).whnf(scopes);
-        if(!(inputSort instanceof Universe)) {
-            throw new Error(`Expected input to be a type, but it was ${inType.toString()}`);
-        }
+        const inType = this.inType.checkType(scopes).evaluateIn(scopes);
         const fresh = new Variable(this.binder, inType), scopes2 = fresh.addTo(scopes);
         const outType = this.outType.check(scopes2);
         const evaluatedOutType = outType.evaluateIn(scopes2);
@@ -130,12 +157,7 @@ export class PiExpr extends Expression {
     check(scopes: Scopes) {
         // when no annotation is supplied, create an unknown small type
         // (TODO: revisit this once I have universe-level metavariables working)
-        const inType = this.inType ? this.inType.check(scopes) : Metavariable.fresh(new Universe(0), scopes);
-        const ev = inType.evaluateIn(scopes);
-        const inputSort = ev.type(scopes).whnf(scopes);
-        if(!(inputSort instanceof Universe)) {
-            throw new Error(`Expected input type to be a type, but it was ${ev.toString()}`);
-        }
+        const inType = this.inType ? this.inType.checkType(scopes) : Metavariable.fresh(new Universe(0), scopes);
         const neutral = new Variable(this.binder, inType);
         const scopes2: Scopes = {
             ...scopes,
@@ -158,13 +180,8 @@ export class PiExpr extends Expression {
             const domain = expected.inType.evaluateIn(scopes);
             let checkedDomain = domain;
             if(this.inType != undefined) {
-                checkedDomain = this.inType.check(scopes);
+                checkedDomain = this.inType.checkType(scopes);
                 const annotatedDomain = checkedDomain.evaluateIn(scopes);
-                const domainSort = annotatedDomain.type(scopes).whnf(scopes);
-                if(!(domainSort instanceof Universe)) {
-                    failure = `Expected input type to be a type, but it was ${annotatedDomain.toString()}`;
-                    return false;
-                }
                 if(!annotatedDomain.unify(domain, scopes)) {
                     failure = `Function parameter has type ${annotatedDomain.toString()}, but the expected type requires ${domain.toString()}`;
                     return false;
@@ -279,10 +296,7 @@ export class LetExpr extends Expression {
     checkInner(scopes: Scopes, expectedType?: Term) {
         let type: Term, value: Term;
         if(this.type !== undefined) {
-            type = this.type.check(scopes).evaluateIn(scopes);
-            if (!(type.type(scopes).whnf(scopes) instanceof Universe)) {
-                throw new Error(`Expected let annotation to be a type, but it was ${type.toString()}`);
-            }
+            type = this.type.checkType(scopes).evaluateIn(scopes);
             value = this.value.verify(scopes, type);
         } else {
             value = this.value.check(scopes);

@@ -1,8 +1,8 @@
 import { ConstructorDefinition, InductiveDefinition } from "../inductive/inductive.js";
 import { InductiveRecExpr } from "../inductive/recursor.js";
-import { CallExpr, Expression, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
+import { CallExpr, Expression, HoleExpr, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
 import { installConstant, Let, Name, Pi, PiType, Scopes, Term, Universe, Variable } from "../kernel/term.js";
-import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS } from "./parser.js";
+import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS, HoleS } from "./parser.js";
 
 type Names = ReadonlyMap<string, Name>;
 /** install additional names and operations */
@@ -39,14 +39,19 @@ export interface SourceAnnotation {
     type: Term;
     name?: string;
 }
+export interface SourceHole {
+    span: Span;
+    expectedType: Term;
+}
 export interface ElaboratedModule {
     scopes: Scopes;
     definitions: ReadonlyMap<string, InstalledSourceDefinition>;
     inductives: ReadonlyMap<string, InstalledSourceInductive>;
     annotations: SourceAnnotation[];
+    holes: SourceHole[];
 }
 
-/** wraps an expression, calling `record` every time its type is checked */
+/** wraps an ordinary expression, recording its inferred type when checked */
 class SourceAnnotatedExpression extends Expression {
     constructor(
         public inner: Expression,
@@ -86,6 +91,35 @@ class SourceAnnotatedExpression extends Expression {
     }
 }
 
+/** a hole. these are collected separately */
+class SourceHoleExpression extends Expression {
+    constructor(
+        public inner: HoleExpr,
+        public span: Span,
+        public record: (hole: SourceHole) => void
+    ) { super(); }
+
+    toString() { return this.inner.toString(); }
+    recordAfterCheck(term: Term, scopes: Scopes) {
+        this.record({span: this.span, expectedType: term.type(scopes)});
+    }
+    check(scopes: Scopes): Term {
+        const term = this.inner.check(scopes);
+        this.recordAfterCheck(term, scopes);
+        return term;
+    }
+    override checkType(scopes: Scopes): Term {
+        const term = this.inner.checkType(scopes);
+        this.recordAfterCheck(term, scopes);
+        return term;
+    }
+    override verify(scopes: Scopes, expectedType: Term): Term {
+        const term = this.inner.verify(scopes, expectedType);
+        this.recordAfterCheck(term, scopes);
+        return term;
+    }
+}
+
 export type InductiveFieldDefinition = {
     binder: Name;
     type: (scopes: Scopes) => Term;
@@ -97,6 +131,7 @@ export class Elaborator {
     globals: Map<string, Name>;
     operators: Names;
     annotations = new Map<string, SourceAnnotation>();
+    holes = new Map<string, SourceHole>();
     constructor(public currentScopes: Scopes, options: ElaboratorOptions = {}) {
         this.globals = new Map(options.globals);
         this.operators = options.operators ?? new Map();
@@ -107,6 +142,16 @@ export class Elaborator {
     recordAnnotation(annotation: SourceAnnotation) {
         const key = `${annotation.span.start.progress}:${annotation.span.end.progress}`;
         this.annotations.set(key, annotation);
+    }
+    get sourceHoles() {
+        return [...this.holes.values()].sort((a, b) =>
+            a.span.start.progress - b.span.start.progress ||
+            b.span.end.progress - a.span.end.progress
+        );
+    }
+    recordHole(hole: SourceHole) {
+        const key = `${hole.span.start.progress}:${hole.span.end.progress}`;
+        this.holes.set(key, hole);
     }
     /** a copy of the currently known global names */
     get globalNames(): Names{
@@ -124,6 +169,7 @@ export class Elaborator {
     /** `elaborate` and install a module */
     elaborateModule(module: ModuleS): ElaboratedModule {
         this.annotations.clear();
+        this.holes.clear();
         const definitions = new Map<string, InstalledSourceDefinition>();
         const inductives = new Map<string, InstalledSourceInductive>();
         for(const declaration of module.decls) {
@@ -139,13 +185,22 @@ export class Elaborator {
             scopes: this.currentScopes,
             definitions,
             inductives,
-            annotations: this.sourceAnnotations
+            annotations: this.sourceAnnotations,
+            holes: this.sourceHoles
         };
     }
     elaborate(syntax: Syntax, locals: Names = new Map()): Expression {
         try {
             let expression: Expression;
-            if(syntax instanceof NameS) {
+            if(syntax instanceof HoleS) {
+                // holes have their own source tracking and are deliberately
+                // not wrapped in SourceAnnotatedExpression
+                return new SourceHoleExpression(
+                    new HoleExpr(),
+                    syntax.span,
+                    hole => this.recordHole(hole)
+                );
+            } else if(syntax instanceof NameS) {
                 const name = locals.get(syntax.name) ?? this.globals.get(syntax.name);
                 if(name == undefined) throw new ElaborationError(`Unknown name "${syntax.name}"`, syntax.span);
                 expression = new IdExpr(name);
@@ -310,7 +365,7 @@ export class Elaborator {
             const capturedLocals = new Map(parameterLocals);
             const field: InductiveFieldDefinition = {
                 binder: kernelName,
-                type: scopes => this.checkSyntax(annotation, capturedLocals, scopes),
+                type: scopes => this.checkTypeSyntax(annotation, capturedLocals, scopes),
                 implicit: binder.implicit
             };
             parameterLocals.set(binder.name, kernelName);
@@ -326,7 +381,7 @@ export class Elaborator {
             const capturedLocals = new Map(indexLocals);
             indices.push({
                 binder: kernelName,
-                type: scopes => this.checkSyntax(pi.domain, capturedLocals, scopes),
+                type: scopes => this.checkTypeSyntax(pi.domain, capturedLocals, scopes),
                 implicit: pi.implicit
             });
             if(sourceBinder != undefined) indexLocals.set(sourceBinder.name, kernelName);
@@ -366,7 +421,7 @@ export class Elaborator {
                 const capturedLocals = new Map(fieldLocals);
                 const field: InductiveFieldDefinition = {
                     binder: kernelName,
-                    type: scopes => this.checkSyntax(annotation, capturedLocals, withSelfFamily(scopes)),
+                    type: scopes => this.checkTypeSyntax(annotation, capturedLocals, withSelfFamily(scopes)),
                     implicit: binder.implicit
                 };
                 fieldLocals.set(binder.name, kernelName);
@@ -594,6 +649,17 @@ export class Elaborator {
             );
         }
     }
+    checkTypeSyntax(syntax: Syntax, locals: Names, scopes: Scopes) {
+        try {
+            return this.elaborate(syntax, locals).checkType(scopes);
+        } catch (error) {
+            if(error instanceof ElaborationError) throw error;
+            throw new ElaborationError(
+                error instanceof Error ? error.message : String(error),
+                syntax.span
+            );
+        }
+    }
     extendLocals(locals: Names, sourceName: string, name: Name): Map<string, Name> {
         const result = new Map(locals);
         result.set(sourceName, name);
@@ -615,12 +681,7 @@ export class Elaborator {
         try {
             let type: Term, value: Term;
             if(typeExpression != undefined) {
-                type = typeExpression.check(this.currentScopes).evaluateIn(this.currentScopes);
-                if(!(type.type(this.currentScopes).whnf(this.currentScopes) instanceof Universe)) {
-                    throw new Error(
-                        `The declared type of "${declaration.name}" is not a type`
-                    );
-                }
+                type = typeExpression.checkType(this.currentScopes).evaluateIn(this.currentScopes);
                 value = valueExpression.verify(this.currentScopes, type);
             } else {
                 value = valueExpression.check(this.currentScopes);

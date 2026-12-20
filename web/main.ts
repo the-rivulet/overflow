@@ -1,7 +1,7 @@
 
 import { emptyScopes, MetaContext, resetMetaCounter, Scopes, Term } from "../kernel/term.js";
 import { installPrelude } from "../prelude/install.js";
-import { Elaborator, ElaboratedModule, SourceAnnotation } from "../parser/elaborator.js";
+import { Elaborator, ElaboratedModule, SourceAnnotation, SourceHole } from "../parser/elaborator.js";
 import { Parser } from "../parser/parser.js";
 import { basicSetup } from "codemirror";
 import { linter, setDiagnostics, Diagnostic } from "@codemirror/lint";
@@ -12,7 +12,9 @@ const parseResult = document.querySelector<HTMLPreElement>("#parse-result")!;
 
 // updated after each compilation
 let sourceAnnotations: readonly SourceAnnotation[] = [];
+let sourceHoles: readonly SourceHole[] = [];
 let diagnostics: readonly Diagnostic[] = [];
+let displayMetaContext: MetaContext | undefined;
 
 function createTooltip(messageText: string, isError = false) {
     const dom = document.createElement("div");
@@ -35,18 +37,31 @@ function findIdentifier(view: EditorView, pos: number): { from: number; to: numb
 }
 
 function findTypeAnnotation(from: number, to: number): SourceAnnotation | undefined {
-    return sourceAnnotations.filter(({span}) =>
-        span.start.progress <= from && span.end.progress >= to
-    ).sort((a, b) => (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress))[0];
+    return sourceAnnotations.filter(({span}) => span.start.progress <= from && span.end.progress >= to)
+        .sort((a, b) => (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress))[0];
+}
+
+function findHoleAnnotation(pos: number): SourceHole | undefined {
+    return sourceHoles.filter(hole => hole.span.start.progress <= pos && pos < hole.span.end.progress)
+        .sort((a, b) => (a.span.end.progress - a.span.start.progress) - (b.span.end.progress - b.span.start.progress))[0];
+}
+
+function displayType(type: Term): string {
+    return displayMetaContext ? displayMetaContext.formatTerm(type) : type.toString();
 }
 
 const messageTooltip = hoverTooltip((view, pos) => {
     const diagnostic = diagnostics.find(({from, to}) => from <= pos && pos < to);
     if(diagnostic) {
         return {pos: diagnostic.from, end: diagnostic.to, above: true, create() {
-            return {
-                dom: createTooltip(diagnostic.message, true)
-            };
+            return {dom: createTooltip(diagnostic.message, true)};
+        }};
+    }
+    const hole = findHoleAnnotation(pos);
+    if(hole) {
+        const from = hole.span.start.progress, to = hole.span.end.progress;
+        return {pos: from, end: to, above: true, create() {
+            return {dom: createTooltip(`Expected type: ${displayType(hole.expectedType)}`, false)};
         }};
     }
     const identifier = findIdentifier(view, pos);
@@ -55,12 +70,14 @@ const messageTooltip = hoverTooltip((view, pos) => {
     if(!annotation) return null;
     return {pos: identifier.from, end: identifier.to, above: true, create() {
         return {
-            dom: createTooltip(displayMetaContext ? displayMetaContext.formatTerm(annotation.type) : annotation.type.toString(), false)
+            dom: createTooltip(
+                displayType(annotation.type),
+                false
+            )
         }}
     };
 }, { hoverTime: 1, hideOnChange: true });
 
-let displayMetaContext: MetaContext | undefined;
 const typeHoverMark = Decoration.mark({class: "cm-type-hover-highlight"});
 const typeHoverHighlight = EditorView.decorations.compute(
     [messageTooltip.active],
@@ -70,7 +87,9 @@ const typeHoverHighlight = EditorView.decorations.compute(
         for(const tooltip of activeTooltips) {
             const from = tooltip.pos;
             const to = tooltip.end ?? from;
-            if(diagnostics.some(diagnostic => diagnostic.from <= from && from < diagnostic.to)) continue;
+            if(diagnostics.some(diagnostic =>
+                diagnostic.from <= from && from < diagnostic.to
+            )) continue;
             // display the annotation
             const annotation = findTypeAnnotation(from, to);
             if(!annotation) continue;
@@ -108,7 +127,7 @@ interface SpanLike {
     end: { progress: number };
 }
 
-function diagnosticFor(error: unknown): Diagnostic | undefined {
+function diagnosticFor(error: unknown, message?: string): Diagnostic | undefined {
     if(!(error instanceof Error)) return undefined;
     const span = (error as Error & { span?: SpanLike }).span;
     if (span == undefined) return undefined;
@@ -116,7 +135,7 @@ function diagnosticFor(error: unknown): Diagnostic | undefined {
     const from = Math.max(0, Math.min(length, span.start.progress));
     const end = Math.max(from, Math.min(length, span.end.progress));
     const to = end == from && from < length ? from + 1 : end;
-    return {from, to, severity: "error", message: error.message};
+    return {from, to, severity: "error", message: message ?? error.message};
 }
 
 function updateDiagnostics(next: readonly Diagnostic[]) {
@@ -179,11 +198,12 @@ function verifyModule(module: ElaboratedModule, scopes: Scopes) {
 
 function compile() {
     sourceAnnotations = [];
+    sourceHoles = [];
+    displayMetaContext = undefined;
     parseResult.textContent = "";
     parseResult.classList.remove("error");
     clearDiagnostics();
     resetMetaCounter();
-    displayMetaContext = undefined;
     const source = editor.state.doc.toString();
     // 1. Parsing
     let syntax;
@@ -206,21 +226,28 @@ function compile() {
     try {
         elaboratedModule = elaborator.elaborateModule(syntax);
         sourceAnnotations = elaboratedModule.annotations;
+        sourceHoles = elaboratedModule.holes;
         showSuccess(
             parseResult,
             `Installed ${elaboratedModule.definitions.size} definition(s) and ${elaboratedModule.inductives.size} inductive type(s). `
         );
     } catch(error) {
         sourceAnnotations = elaborator.sourceAnnotations;
+        sourceHoles = elaborator.sourceHoles;
         showError(parseResult, error);
         return;
     }
     // 3. Check
     try {
         const verified = verifyModule(elaboratedModule, elaboratedModule.scopes);
+        const holeSummary = sourceHoles.length
+            ? `\n\nOpen holes:\n` + sourceHoles.map(hole => `  ${hole.span.start.line}:${hole.span.start.column} : ${displayType(hole.expectedType)}`).join("\n")
+            : "";
         showSuccess(
             parseResult,
-            `Checked ${verified.length} declaration(s).\n\n` + (verified.length ? verified.join("\n") : "No declarations to check.")
+            `Checked ${verified.length} declaration(s).\n\n` +
+            (verified.length ? verified.join("\n") : "No declarations to check.") +
+            holeSummary
         );
     } catch(error) {
         showError(parseResult, error);
