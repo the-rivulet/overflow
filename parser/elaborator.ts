@@ -1,7 +1,8 @@
 import { ConstructorDefinition, InductiveDefinition } from "../inductive/inductive.js";
+import { InductiveRecExpr } from "../inductive/recursor.js";
 import { CallExpr, Expression, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
 import { Let, Name, Pi, PiType, Scopes, Term, Universe, Variable } from "../kernel/term.js";
-import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, Span, Syntax, UniverseS } from "./parser.js";
+import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS } from "./parser.js";
 
 type Names = ReadonlyMap<string, Name>;
 /** install additional names and operations */
@@ -161,6 +162,8 @@ export class Elaborator {
                 expression = this.elaboratePiType(syntax, locals);
             } else if(syntax instanceof LetS) {
                 expression = this.elaborateLet(syntax, locals);
+            } else if(syntax instanceof RecS) {
+                expression = this.elaborateRec(syntax, locals);
             } else if(syntax instanceof InfixS) {
                 expression = this.elaborateInfix(syntax, locals);
             } else if(syntax instanceof GroupS) {
@@ -224,6 +227,30 @@ export class Elaborator {
         const innerLocals = this.extendLocals(locals, syntax.binder, name);
         const body = this.elaborate(syntax.then, innerLocals);
         return new LetExpr(name, annotation, value, body);
+    }
+    elaborateRec(syntax: RecS, locals: Names) {
+        const variable = this.elaborate(syntax.variable, locals);
+        const motive = this.elaborate(syntax.motive, locals);
+        const cases = new Map<symbol, Expression>();
+        const caseNames = new Set<string>();
+        for(const branch of syntax.cases) {
+            if(caseNames.has(branch.constructorName)) {
+                throw new ElaborationError(
+                    `Duplicate recursor case "${branch.constructorName}"`,
+                    branch.constructorSpan
+                );
+            }
+            caseNames.add(branch.constructorName);
+            const constructor = this.globals.get(branch.constructorName);
+            if(constructor == undefined) {
+                throw new ElaborationError(
+                    `Unknown constructor "${branch.constructorName}" in recursor case`,
+                    branch.constructorSpan
+                );
+            }
+            cases.set(constructor.id, this.elaborate(branch.body, locals));
+        }
+        return new InductiveRecExpr(motive, cases, variable);
     }
     elaborateInfix(syntax: InfixS, locals: Names) {
         const configured = this.operators.get(syntax.operator);

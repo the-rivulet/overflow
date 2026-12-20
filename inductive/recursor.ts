@@ -346,53 +346,88 @@ export class InductiveRec extends Term {
 
 /** constructs an induction expression */
 export class InductiveRecExpr extends Expression {
+    public definition: InductiveDefinition | undefined;
+    public motive: Expression;
+    public cases: ReadonlyMap<symbol, Expression>;
+    public variable: Expression;
+    constructor(definition: InductiveDefinition, motive: Expression, cases: ReadonlyMap<symbol, Expression>, variable: Expression);
+    constructor(motive: Expression, cases: ReadonlyMap<symbol, Expression>, variable: Expression);
+    // combine the overloads...
     constructor(
-        public definition: InductiveDefinition,
-        public motive: Expression,
-        public cases: ReadonlyMap<symbol, Expression>,
-        public variable: Expression
-    ) { super(); }
+        definitionOrMotive: InductiveDefinition | Expression,
+        motiveOrCases: Expression | ReadonlyMap<symbol, Expression>,
+        casesOrVariable: ReadonlyMap<symbol, Expression> | Expression,
+        explicitVariable?: Expression
+    ) {
+        super();
+        if(definitionOrMotive instanceof InductiveDefinition) {
+            if(!(motiveOrCases instanceof Expression) || explicitVariable == undefined || casesOrVariable instanceof Expression) {
+                throw new Error("Invalid InductiveRecExpr constructor arguments");
+            }
+            this.definition = definitionOrMotive;
+            this.motive = motiveOrCases;
+            this.cases = casesOrVariable;
+            this.variable = explicitVariable;
+        } else {
+            if(motiveOrCases instanceof Expression || !(casesOrVariable instanceof Expression) || explicitVariable != undefined) {
+                throw new Error("Invalid InductiveRecExpr constructor arguments");
+            }
+            this.definition = undefined;
+            this.motive = definitionOrMotive;
+            this.cases = motiveOrCases;
+            this.variable = casesOrVariable;
+        }
+    }
     toString() {
-        const renderedCases = this.definition.constructors.map(constructor => {
-            const branch = this.cases.get(constructor.name.id);
-            return `${constructor.name.name} ⇒ ${branch?.toString() ?? "<missing>"}`;
-        }).join(", ");
-        return `${this.definition.name.name}.rec [${renderedCases}] ${this.variable.toString()}`;
+        const renderedCases = this.definition == undefined
+            ? [...this.cases.values()].map(branch => branch.toString()).join(", ")
+            : this.definition.constructors.map(constructor => {
+                const branch = this.cases.get(constructor.name.id);
+                return `${constructor.name.name} ⇒ ${branch?.toString() ?? "<missing>"}`;
+            }).join(", ");
+        const family = this.definition?.name.name ?? "rec";
+        return `${family} [${renderedCases}] ${this.variable.toString()}`;
     }
     check(scopes: Scopes) {
         let result: InductiveRec | undefined;
         const succeeded = scopes.mc.transaction(() => {
-            const knownConstructors = new Set(this.definition.constructors.map(constructor => constructor.name.id));
-            for(const constructor of this.definition.constructors) {
+            const variable = this.variable.check(scopes);
+            const vtype = variable.type(scopes).whnf(scopes);
+            if(!(vtype instanceof InductiveClass)) {
+                throw new Error(`Cannot eliminate ${variable.toString()} because its type (${vtype.toString()}) is not an inductive family`);
+            }
+            const definition = this.definition ?? vtype.definition;
+            if(vtype.definition != definition) {
+                throw new Error(`Cannot eliminate ${variable.toString()} as ${definition.name.name}`);
+            }
+            const knownConstructors = new Set(definition.constructors.map(constructor => constructor.name.id));
+            for(const constructor of definition.constructors) {
                 if(!this.cases.has(constructor.name.id)) throw new Error(`Missing eliminator case for ${constructor.name.name}`);
             }
             for(const id of this.cases.keys()) {
                 if(!knownConstructors.has(id)) {
-                    throw new Error(`Eliminator contains a case that does not belong to ${this.definition.name.name}`);
+                    throw new Error(`Eliminator contains a case that does not belong to ${definition.name.name}`);
                 }
-            }
-            const variable = this.variable.check(scopes);
-            const vtype = variable.type(scopes).whnf(scopes);
-            if(!(vtype instanceof InductiveClass) ||
-                vtype.definition != this.definition) {
-                throw new Error(`Cannot eliminate ${variable.toString()} as ${this.definition.name.name}`);
             }
             const parameters = [...vtype.parameters];
             const motive = this.motive.check(scopes);
             const checkedCases = new Map<symbol, Term>();
-            for(const constructor of this.definition.constructors) {
+            for(const constructor of definition.constructors) {
                 const branchExpression = this.cases.get(constructor.name.id)!;
-                const expectedBranchType = this.definition.constructorCaseType(constructor, parameters, motive, scopes);
+                const expectedBranchType = definition.constructorCaseType(constructor, parameters, motive, scopes);
                 // check the other way (to potentially assign more stuff)
                 const checkedBranch = branchExpression.verify(scopes, expectedBranchType);
                 checkedCases.set(constructor.name.id, checkedBranch);
             }
-            const eliminator = new InductiveRec(this.definition, parameters, motive, checkedCases, variable);
+            const eliminator = new InductiveRec(definition, parameters, motive, checkedCases, variable);
             eliminator.type(scopes); // this runs some checks
             result = eliminator;
             return true;
         });
-        if(!succeeded || result == undefined) throw new Error(`Failed to elaborate ${this.definition.name.name} eliminator`);
+        if(!succeeded || result == undefined) {
+            const family = this.definition?.name.name ?? "inductive";
+            throw new Error(`Failed to elaborate ${family} eliminator`);
+        }
         return result;
     }
 }

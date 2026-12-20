@@ -25,7 +25,14 @@ export interface Token {
     span: Span;
 }
 
-enum Keyword { definition = "def", inductive = "inductive", function = "fn", let = "let", universe = "Type" }
+enum Keyword {
+    definition = "def",
+    inductive = "inductive",
+    function = "fn",
+    let = "let",
+    universe = "Type",
+    recursor = "rec"
+}
 function isKeyword(value: string): value is Keyword {
   return Object.values<string>(Keyword).includes(value);
 }
@@ -191,6 +198,8 @@ export class PiTypeS extends Syntax { constructor(public binder: Binder | undefi
 export class LetS extends Syntax { constructor(public binder: string, public annotation: Syntax | undefined, public value: Syntax, public then: Syntax, span: Span, public binderSpan: Span = span) { super(span); } }
 export class InfixS extends Syntax { constructor(public operator: string, public left: Syntax, public right: Syntax, span: Span) { super(span); } }
 export class GroupS extends Syntax { constructor(public expr: Syntax, span: Span) { super(span); } }
+export class RecCaseS { constructor(public constructorName: string, public body: Syntax, public span: Span, public constructorSpan: Span) {} }
+export class RecS extends Syntax { constructor(public variable: Syntax, public motive: Syntax, public cases: RecCaseS[], span: Span) { super(span); } }
 export class DefinitionS extends Syntax { constructor(public name: string, public type: Syntax | undefined, public value: Syntax, span: Span, public nameSpan: Span = span) { super(span); } }
 export class ConstructorS extends Syntax {constructor( public name: string, public fields: Binder[], public result: Syntax | undefined, span: Span, public nameSpan: Span = span) { super(span); } }
 export class InductiveS extends Syntax { constructor(public name: string, public parameters: Binder[], public familyType: Syntax, public constructors: ConstructorS[], span: Span, public nameSpan: Span = span) { super(span); } }
@@ -339,6 +348,7 @@ export class Parser {
         else if(this.atKeyword(Keyword.universe)) return this.parseUniverse();
         else if(this.atKeyword(Keyword.function)) return this.parseLambda();
         else if(this.atKeyword(Keyword.let)) return this.parseLet();
+        else if(this.atKeyword(Keyword.recursor)) return this.parseRec();
         else if(token.text == "(" && this.looksLikeTypedBinder("(")) return this.parseDependentPi("(", ")");
         else if(token.text == "{" && this.looksLikeTypedBinder("{")) return this.parseDependentPi("{", "}");
         else if(this.matchText("(")) {
@@ -425,20 +435,43 @@ export class Parser {
         const body = this.parseExpr(0);
         return new LetS(name.text, annotation, value, body, combineSpans(keyword.span, body.span), name.span);
     }
+    parseRec() {
+        const keyword = this.expectKeyword(Keyword.recursor);
+        const variable = this.parseExpr(0);
+        this.expectText(":");
+        const motive = this.parseExpr(0);
+        this.expectText("{");
+        const cases: RecCaseS[] = [];
+        while(!this.atText("}")) {
+            if(this.atEOF()) throw this.error(`Expected "}" to close recursor cases`);
+            const constructor = this.expectIdentifier();
+            this.expectText("=>");
+            const body = this.parseExpr(0);
+            cases.push(new RecCaseS(
+                constructor.text,
+                body,
+                combineSpans(constructor.span, body.span),
+                constructor.span
+            ));
+            if(!this.matchText(";") && !this.atText("}")) {
+                throw this.error(`Expected ";" or "}" after recursor case`);
+            }
+        }
+        const close = this.expectText("}");
+        return new RecS(variable, motive, cases, combineSpans(keyword.span, close.span));
+    }
 
     // utilities
     looksLikeTypedBinder(open: string) {
-        return (
-            this.atText(open) &&
-            this.peek(1).kind == TokenKind.identifier &&
-            this.peek(2).text == ":"
-        );
+        return (this.atText(open) && this.peek(1).kind == TokenKind.identifier && this.peek(2).text == ":");
     }
     startsExpression(token: Token) {
         if(token.kind == TokenKind.identifier) return true;
         else if(token.kind == TokenKind.keyword) {
-            return ([Keyword.universe, Keyword.function, Keyword.let] as string[]).includes(token.text);
-        } else return ["(", "{"].includes(token.text);
+            return ([Keyword.universe, Keyword.function, Keyword.let, Keyword.recursor] as string[]).includes(token.text);
+        } else if(token.text == "(") return true;
+        else if(token.text == "{") return this.looksLikeTypedBinder("{");
+        else return false;
     }
     atEOF() { return this.peek().kind == TokenKind.eof; }
     atText(text: string) { return this.peek().text == text; }
