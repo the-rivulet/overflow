@@ -93,18 +93,45 @@ export class TypeContext {
         );
     }
 }
-/** the value context stores variables and their assigned values (if those are known). yes, I realize that it
-looks exactly like `TypeContext`... trust me, they're different in some way, maybe. */
+/** The value context stores local substitutions and global references. Global definitions are
+kept separately so references can remain named until reduction explicitly unfolds them. */
 export class ValueContext {
-    constructor(public map: Map<symbol, Term> = new Map(), public parent?: ValueContext) {}
+    constructor(
+        public map: Map<symbol, Term> = new Map(),
+        public parent?: ValueContext,
+        /** definitions are kept separately from the references stored in `map` */
+        public definitions: Map<symbol, Term> = new Map()
+    ) {}
     get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    getDefinition(id: symbol): Term | undefined {
+        return this.definitions.get(id) ?? this.parent?.getDefinition(id);
+    }
     extend(id: symbol, value: Term) { return new ValueContext(new Map([[id, value]]), this); }
+    extendConstant(id: symbol, constant: Constant, definition: Term) {
+        return new ValueContext(new Map([[id, constant]]), this, new Map([[id, definition]]));
+    }
     overlayValueContext(fallback: ValueContext): ValueContext {
         if(this == fallback) return this;
         return new ValueContext(
             new Map(this.map),
-            this.parent ? this.parent.overlayValueContext(fallback) : fallback
+            this.parent ? this.parent.overlayValueContext(fallback) : fallback,
+            new Map(this.definitions)
         );
+    }
+    overlayDefinitions(fallback: ValueContext): ValueContext {
+        if(this == fallback) return this;
+        const definitions = new Map<symbol, Term>();
+        for(let current: ValueContext | undefined = this; current != undefined; current = current.parent) {
+            for(const [id, definition] of current.definitions) {
+                if(!definitions.has(id)) definitions.set(id, definition);
+            }
+        }
+        for(let current: ValueContext | undefined = fallback; current != undefined; current = current.parent) {
+            for(const [id, definition] of current.definitions) {
+                if(!definitions.has(id)) definitions.set(id, definition);
+            }
+        }
+        return new ValueContext(new Map(this.map), this.parent, definitions);
     }
 }
 /** the meta context stores metavariables' assigned values (if they have them). */
@@ -224,20 +251,24 @@ export class Metavariable extends Term {
         const declaration = scopes.mc.getDeclaration(this.name.id);
         if(declaration == undefined) throw new Error(`Metavariable ${this.name.name} is not registered`);
         const values = new Map<symbol, Term>();
-        // ok I just learned that you can do `for`s like this
-        // this is chaotic evil programming
-        // probably not going to do this again but it's weirdly convenient here
+        const definitions = new Map<symbol, Term>();
         for(let current: ValueContext | undefined = scopes.vc; current != undefined; current = current.parent) {
             for(const [variable, value] of current.map) {
                 if(!values.has(variable)) values.set(variable, value);
+            }
+            for(const [id, definition] of current.definitions) {
+                if(!definitions.has(id)) definitions.set(id, definition);
             }
         }
         for(let current: ValueContext | undefined = declaration.localVC; current != undefined; current = current.parent) {
             for(const [variable, value] of current.map) {
                 if(!values.has(variable)) values.set(variable, value);
             }
+            for(const [id, definition] of current.definitions) {
+                if(!definitions.has(id)) definitions.set(id, definition);
+            }
         }
-        return {...scopes, tc: declaration.localTC, vc: new ValueContext(values)};
+        return {...scopes, tc: declaration.localTC, vc: new ValueContext(values, undefined, definitions)};
     }
     override evaluateIn(scopes: Scopes): Term {
         const solution = scopes.mc.get(this.name.id);
@@ -291,7 +322,9 @@ export class Variable extends Term {
     }
     override whnf(scopes: Scopes): Term {
         const id = this.name.id, value = this.evaluateIn(scopes);
-        if(value == this || (value instanceof Variable && value.name.id == id)) return value;
+        if(value == this) return this;
+        else if(value instanceof Constant) return value.whnf(scopes);
+        else if(value instanceof Variable && value.name.id == id) return value;
         else return value.whnf(scopes);
     }
     override normalize(scopes: Scopes): Term {
@@ -299,6 +332,42 @@ export class Variable extends Term {
         if(head instanceof Variable && head.name.id == this.name.id) return head;
         return head.normalize(scopes);
     }
+}
+
+/** something I don't really feel like unfolding */
+export class Constant extends Variable {
+    constructor(name: Name, declaredType: Term) {
+        super(name, declaredType);
+        this.freeVariables = new Set(declaredType.freeVariables);
+    }
+    override type(scopes: Scopes): Term {
+        return (scopes.tc.get(this.name.id) ?? this.declaredType).evaluateIn(scopes);
+    }
+    override evaluate(): Term {
+        return this;
+    }
+    override whnf(scopes: Scopes): Term {
+        const definition = scopes.vc.getDefinition(this.name.id);
+        if(definition == undefined) return this;
+        const unfolded = definition.evaluateIn(scopes);
+        return unfolded == this ? this : unfolded.whnf(scopes);
+    }
+}
+
+/** install a constant into a scope without prematurely evaluating it */
+export function installConstant(scopes: Scopes, name: Name, declaredType: Term, definition: Term) {
+    if(scopes.tc.has(name.id)) throw new Error(`Name ${name.name} is already defined`);
+    const closedType = declaredType.evaluateIn(scopes);
+    const closedDefinition = definition.evaluateIn(scopes);
+    const constant = new Constant(name, closedType);
+    return {
+        constant,
+        scopes: {
+            ...scopes,
+            tc: scopes.tc.extend(name.id, closedType),
+            vc: scopes.vc.extendConstant(name.id, constant, closedDefinition)
+        }
+    };
 }
 
 export interface TermMetadata {
@@ -597,8 +666,16 @@ export class ClosedPi extends Pi {
     }
     /** use the caller's `MetaContext`, but add my binder to it */
     applicationScopes(argument: Term, callerScopes: Scopes): Scopes {
-        const capturedScopes: Scopes = {...this.myScopes, mc: callerScopes.mc};
-        return {...capturedScopes, vc: capturedScopes.vc.extend(this.binder.id, argument)};
+        const applicationScopes: Scopes = {
+            tc: this.myScopes.tc,
+            vc: this.myScopes.vc.overlayDefinitions(callerScopes.vc),
+            mc: callerScopes.mc
+        };
+        return {
+            ...applicationScopes,
+            tc: applicationScopes.tc.extend(this.binder.id, this.inType),
+            vc: applicationScopes.vc.extend(this.binder.id, argument)
+        };
     }
     /** apply using a different set of scopes */
     applyIn(argument: Term, callerScopes: Scopes) {

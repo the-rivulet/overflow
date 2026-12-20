@@ -1,6 +1,6 @@
 import { InductiveRec } from "../inductive/recursor.js";
 import { IdExpr } from "../kernel/expression.js";
-import { applyMany, Call, emptyScopes, Name, Pi, PiType, Variable } from "../kernel/term.js";
+import { applyMany, Call, Constant, emptyScopes, Name, Pi, PiType, Variable } from "../kernel/term.js";
 import { natType, successor, zero } from "../prelude/nat.js";
 import { eqDefinition, eqType, installEq, refl, reflConstructor } from "../prelude/eq.js";
 import { installEqTheorems, jName, symmName, transName } from "../library/eq.js";
@@ -35,7 +35,9 @@ describe("propositional equality and J", () => {
 
     it("installs J as an ordinary term in the supplied scope", () => {
         const installedJ = scopes.vc.get(jName.id);
-        expect(installedJ).toBe(eq.thm.jTerm);
+        expect(installedJ).toBeInstanceOf(Constant);
+        expect(installedJ?.toString()).toBe("Eq.j");
+        expect(scopes.vc.getDefinition(jName.id)).toBe(eq.thm.jTerm);
         expect(scopes.tc.get(jName.id)).toBe(eq.thm.jType);
     });
 
@@ -109,9 +111,11 @@ describe("propositional equality and J", () => {
         expect(application.whnf(proofScopes)).toBeInstanceOf(InductiveRec);
     });
     it("installs symmetry and transitivity correctly", () => {
-        expect(scopes.vc.get(symmName.id)).toBe(eq.thm.symmTerm);
+        expect(scopes.vc.get(symmName.id)).toBeInstanceOf(Constant);
+        expect(scopes.vc.getDefinition(symmName.id)).toBe(eq.thm.symmTerm);
         expect(scopes.tc.get(symmName.id)).toBe(eq.thm.symmType);
-        expect(scopes.vc.get(transName.id)).toBe(eq.thm.transTerm);
+        expect(scopes.vc.get(transName.id)).toBeInstanceOf(Constant);
+        expect(scopes.vc.getDefinition(transName.id)).toBe(eq.thm.transTerm);
         expect(scopes.tc.get(transName.id)).toBe(eq.thm.transType);
         expect(eq.thm.symmTerm.type(scopes).isDefEq(eq.thm.symmType, scopes)).toBe(true);
         expect(eq.thm.transTerm.type(scopes).isDefEq(eq.thm.transType, scopes)).toBe(true);
@@ -119,8 +123,8 @@ describe("propositional equality and J", () => {
         const transReferenceType = new IdExpr(transName).check(scopes).type(scopes).whnf(scopes);
         expect(symmReferenceType).toBeInstanceOf(PiType);
         expect(transReferenceType).toBeInstanceOf(PiType);
-        expect((symmReferenceType as PiType).implicit).toBe(false);
-        expect((transReferenceType as PiType).implicit).toBe(false);
+        expect((symmReferenceType as PiType).implicit).toBe(true);
+        expect((transReferenceType as PiType).implicit).toBe(true);
     });
 
     it("symmetry has the expected type and maps refl to refl", () => {

@@ -1,7 +1,7 @@
 import { ConstructorDefinition, InductiveDefinition } from "../inductive/inductive.js";
 import { InductiveRecExpr } from "../inductive/recursor.js";
 import { CallExpr, Expression, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
-import { Let, Name, Pi, PiType, Scopes, Term, Universe, Variable } from "../kernel/term.js";
+import { installConstant, Let, Name, Pi, PiType, Scopes, Term, Universe, Variable } from "../kernel/term.js";
 import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS } from "./parser.js";
 
 type Names = ReadonlyMap<string, Name>;
@@ -634,11 +634,7 @@ export class Elaborator {
                 name: declaration.name
             });
             // install it!
-            this.currentScopes = {
-                ...this.currentScopes,
-                tc: this.currentScopes.tc.extend(name.id, type),
-                vc: this.currentScopes.vc.extend(name.id, value)
-            };
+            this.currentScopes = installConstant(this.currentScopes, name, type, value).scopes;
             this.globals.set(declaration.name, name);
             return {sourceName: declaration.name, name, type, value};
         } catch(error) {

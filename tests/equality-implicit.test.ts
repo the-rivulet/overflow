@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyMany, Call, emptyScopes, Name, Pi, PiType, Variable } from "../kernel/term.js";
+import { applyMany, Call, Constant, emptyScopes, Name, Pi, PiType, Variable } from "../kernel/term.js";
 import { CallExpr, IdExpr, PiExpr, UniverseExpr } from "../kernel/expression.js";
 import { installEq, eqDefinition, eqType, refl, reflConstructor } from "../prelude/eq.js";
 import { installNat, natDefinition, natType, successor, succCons, zero } from "../prelude/nat.js";
@@ -101,7 +101,9 @@ describe("equality congruence", () => {
     it("installs congruence as an ordinary J-derived function", () => {
         const {scopes, theorems} = installEquality();
         const congr = scopes.vc.get(congrName.id)!;
-        expect(congr).toBe(theorems.congrTerm);
+        expect(congr).toBeInstanceOf(Constant);
+        expect(congr.toString()).toBe("Eq.congr");
+        expect(scopes.vc.getDefinition(congrName.id)).toBe(theorems.congrTerm);
         expect(theorems.congrTerm.type(scopes).isDefEq(theorems.congrType, scopes)).toBe(true);
     });
 

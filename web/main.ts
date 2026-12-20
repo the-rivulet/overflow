@@ -177,8 +177,7 @@ function verifyModule(module: ElaboratedModule, scopes: Scopes) {
         if (!actualType.isDefEq(declaration.type, scopes)) {
             throw new Error(`Kernel verification failed for "${declaration.name}": expected ${declaration.type.toString()}, got ${actualType.toString()}`);
         }
-        // try WHNF-ing it
-        verified.push(`${declaration.name} : ${declaration.type.normalize(scopes).toString()}`);
+        verified.push(`${declaration.name} : ${declaration.type.toString()}`);
     }
     return verified;
 }

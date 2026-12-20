@@ -1,4 +1,4 @@
-import { Call, ClosedPiType, Let, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
+import { Call, ClosedPiType, Constant, Let, Metavariable, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "./term.js";
 
 /** expressions, one of the fundamental parts of the language. this is the part that is directly written. */
 export abstract class Expression {
@@ -31,17 +31,23 @@ export class UniverseExpr extends Expression {
 export class IdExpr extends Expression {
     constructor(public variable: Name) { super(); }
     toString() { return this.variable.name; }
-    check(scopes: Scopes) {
-        const t = scopes.tc.get(this.variable.id);
-        if(t == undefined) throw new Error(`Dereferencing ${this.variable.name} failed`);
-        return new Variable(this.variable, t);
-    }
-    override verify(scopes: Scopes, expectedType: Term) {
+    private reference(scopes: Scopes): Term {
         const declaredType = scopes.tc.get(this.variable.id);
         if(declaredType == undefined) {
             throw new Error(`Dereferencing ${this.variable.name} failed`);
         }
-        const variable = new Variable(this.variable, declaredType);
+        // Global constants are stable references. Keep the existing local-variable
+        // behavior, where evaluation performs any substitution from ValueContext.
+        const reference = scopes.vc.get(this.variable.id);
+        return reference instanceof Constant
+            ? reference
+            : new Variable(this.variable, declaredType);
+    }
+    check(scopes: Scopes) {
+        return this.reference(scopes);
+    }
+    override verify(scopes: Scopes, expectedType: Term) {
+        const variable = this.reference(scopes);
         if(variable.type(scopes).tryUnify(expectedType, scopes)) return variable;
         // otherwise, try inserting implicits
         const inserted = insertLeadingImplicitArguments(variable, scopes);

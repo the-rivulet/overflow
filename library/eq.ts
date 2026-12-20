@@ -1,6 +1,6 @@
-import { Call, emptyScopes, Name, Pi, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "../kernel/term.js";
-import { InductiveRec, InductiveRecExpr } from "../inductive/recursor.js";
-import { eqDefinition, eqType, refl, reflConstructor } from "../prelude/eq.js";
+import { installConstant, Name, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "../kernel/term.js";
+import { InductiveRecExpr } from "../inductive/recursor.js";
+import { eqDefinition, eqType, reflConstructor } from "../prelude/eq.js";
 import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
 
 // helpers for constructing "J", an enigmatically named function
@@ -85,7 +85,7 @@ function buildJExpression() {
     ], recursor);
 }
 
-export const jName = new Name("J");
+export const jName = new Name("Eq.j");
 export const jDefinition = buildJExpression();
 
 // some equality theorems
@@ -178,30 +178,14 @@ export function installEqTheorems(scopes: Scopes) {
     }
 
     const jTerm = jDefinition.evaluateIn(scopes), jType = jTerm.type(scopes);
-    let currentScopes: Scopes = {
-        ...scopes,
-        tc: scopes.tc.extend(jName.id, jType),
-        vc: scopes.vc.extend(jName.id, jTerm)
-    };
+    let currentScopes = installConstant(scopes, jName, jType, jTerm).scopes;
 
     const symmTerm = symDefinition.evaluateIn(currentScopes), symmType = symmTerm.type(currentScopes);
-    currentScopes = {
-        ...currentScopes,
-        tc: currentScopes.tc.extend(symmName.id, symmType),
-        vc: currentScopes.vc.extend(symmName.id, symmTerm)
-    };
+    currentScopes = installConstant(currentScopes, symmName, symmType, symmTerm).scopes;
     const transTerm = transDefinition.evaluateIn(currentScopes), transType = transTerm.type(currentScopes);
-    currentScopes = {
-        ...currentScopes,
-        tc: currentScopes.tc.extend(transName.id, transType),
-        vc: currentScopes.vc.extend(transName.id, transTerm)
-    };
+    currentScopes = installConstant(currentScopes, transName, transType, transTerm).scopes;
     const congrTerm = congrDefinition.evaluateIn(currentScopes), congrType = congrTerm.type(currentScopes);
-    currentScopes = {
-        ...currentScopes,
-        tc: currentScopes.tc.extend(congrName.id, congrType),
-        vc: currentScopes.vc.extend(congrName.id, congrTerm)
-    };
+    currentScopes = installConstant(currentScopes, congrName, congrType, congrTerm).scopes;
 
     return {
         ...scopes,

@@ -1,4 +1,4 @@
-import { Call, Metavariable, Name, Pi, PiType, Scopes, Term, TermMetadata, TypeClosure, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { Call, installConstant, Metavariable, Name, Pi, PiType, Scopes, Term, TermMetadata, TypeClosure, Universe, ValueContext, Variable } from "../kernel/term.js";
 
 // inductive types! these are seriously complicated!
 
@@ -307,10 +307,15 @@ type OccurrenceTarget =
     };
 
 /** apply an eliminator motive to the indices then the eliminated value */
-export function applyInductiveMotive(motive: Term, indices: Term[], value: Term) {
+export function applyInductiveMotive(motive: Term, indices: Term[], value: Term, scopes: Scopes) {
+    const applyHead = (func: Term, argument: Term): Term => {
+        const reduced = func.whnf(scopes);
+        if(reduced instanceof Pi) return reduced.evaluateIn(scopes).applyIn(argument, scopes);
+        return new Call(reduced, argument);
+    };
     let result = motive;
-    for(const index of indices) result = new Call(result, index);
-    return new Call(result, value);
+    for(const index of indices) result = applyHead(result, index);
+    return applyHead(result, value);
 }
 
 /** inductive definitions are the first structure I've made that isn't an "expression". so, they don't get
@@ -706,7 +711,7 @@ export class InductiveDefinition {
     occurrenceHypothesisType(plan: OccurrencePlan, motive: Term, value: Term, scopes: Scopes): Term {
         switch(plan.kind) {
             case "recursive":
-                return applyInductiveMotive(motive, plan.familyType.indices, value);
+                return applyInductiveMotive(motive, plan.familyType.indices, value, scopes);
             case "nested": {
                 const predicates = new Map<number, Term>();
                 for(const parameter of plan.parameters) {
@@ -835,7 +840,7 @@ export class InductiveDefinition {
             const constructorValue = this.buildConstructorValue(constructor, parameterValues, fieldValues, fieldScopes);
             const buildHypotheses = (index: number, currentScopes: Scopes): Term => {
                 if(index == recursiveOccurrences.length) {
-                    return applyInductiveMotive(motive, constructorValue.resultIndices, constructorValue);
+                    return applyInductiveMotive(motive, constructorValue.resultIndices, constructorValue, currentScopes);
                 }
                 const occurrence = recursiveOccurrences[index]!;
                 const recursiveValue = fieldValues[occurrence.index]!;
@@ -930,22 +935,14 @@ export class InductiveDefinition {
         this.validatePositivity(scopes); // ensure there are no evil recursive definitions
         const familyTerm = this.familyTerm(scopes);
         const familyType = familyTerm.type(scopes);
-        let currentScopes: Scopes = {
-            ...scopes,
-            tc: scopes.tc.extend(this.name.id, familyType),
-            vc: scopes.vc.extend(this.name.id, familyTerm)
-        };
+        let currentScopes = installConstant(scopes, this.name, familyType, familyTerm).scopes;
         const constructorTerms = new Map<symbol, Term>(), constructorTypes = new Map<symbol, Term>();
         for(const constructor of this.constructors) {
             const constructorTerm = this.construct(constructor, currentScopes);
             const constructorType = constructorTerm.type(currentScopes);
             constructorTerms.set(constructor.name.id, constructorTerm);
             constructorTypes.set(constructor.name.id, constructorType);
-            currentScopes = {
-                ...currentScopes,
-                tc: currentScopes.tc.extend(constructor.name.id, constructorType),
-                vc: currentScopes.vc.extend(constructor.name.id, constructorTerm)
-            };
+            currentScopes = installConstant(currentScopes, constructor.name, constructorType, constructorTerm).scopes;
         }
         return {
             definition: this,

@@ -1,6 +1,6 @@
 import { InductiveRecExpr } from "../inductive/recursor.js";
 import { CallExpr, Expression, IdExpr, PiExpr } from "../kernel/expression.js";
-import { Name, Scopes } from "../kernel/term.js";
+import { installConstant, Name, Scopes } from "../kernel/term.js";
 import { eqDefinition, reflConstructor } from "../prelude/eq.js";
 import { addName, natDefinition, zeroCons, succCons } from "../prelude/nat.js";
 import { congrName } from "./eq.js";
@@ -45,12 +45,9 @@ export function installNatTheorems(scopes: Scopes) {
     }
     const addZeroRightTerm = buildAddZeroRightExpression().evaluateIn(scopes);
     const addZeroRightType = addZeroRightTerm.type(scopes);
+    const installed = installConstant(scopes, addZeroRightName, addZeroRightType, addZeroRightTerm);
     return {
-        scopes: {
-            ...scopes,
-            tc: scopes.tc.extend(addZeroRightName.id, addZeroRightType),
-            vc: scopes.vc.extend(addZeroRightName.id, addZeroRightTerm)
-        },
+        scopes: installed.scopes,
         addZeroRightTerm,
         addZeroRightType
     };

@@ -31,7 +31,8 @@ function buildParameterLiftingCases(
                 type: () => applyInductiveMotive(
                     motive,
                     occurrence.plan.familyType.indices,
-                    fieldValues[occurrence.index]!
+                    fieldValues[occurrence.index]!,
+                    fieldScopes
                 )
             }));
             return buildPiTelescope(ihEntries, fieldScopes, (ihValues, finalScopes) => {
@@ -215,7 +216,7 @@ export class InductiveRec extends Term {
         const familyType = new InductiveClass(this.definition, this.parameters, indexVariables);
         const value = new Variable(new Name(`_${this.definition.name.name}`), familyType);
         const valueScopes = value.addTo(currentScopes);
-        const result = applyInductiveMotive(this.motive, indexVariables, value);
+        const result = applyInductiveMotive(this.motive, indexVariables, value, valueScopes);
         if(!(result.type(valueScopes).whnf(valueScopes) instanceof Universe)) {
             throw new Error(`Motive for ${this.definition.name.name} must return a type`);
         }
@@ -244,7 +245,7 @@ export class InductiveRec extends Term {
         this.checkCases(scopes);
         const motive = this.motive.evaluateIn(scopes);
         const variable = this.variable.evaluateIn(scopes);
-        const resultType = applyInductiveMotive(motive, inType.indices, variable).evaluateIn(scopes);
+        const resultType = applyInductiveMotive(motive, inType.indices, variable, scopes);
         if(!(resultType.type(scopes).whnf(scopes) instanceof Universe)) {
             throw new Error(`Eliminator result for ${this.definition.name.name} is not a type`);
         }
