@@ -1,23 +1,11 @@
-def Nat.addZeroRight := fn (n : Nat) =>
-    rec n : fn (value : Nat) => Eq Nat (Nat.add value Nat.zero) value {
-        Nat.zero => Eq.refl Nat.zero;
-        Nat.succ => fn (predecessor : Nat)
-            (ih : Eq Nat (Nat.add predecessor Nat.zero) predecessor) =>
-            Eq.congr Nat.succ (Nat.add predecessor Nat.zero) predecessor ih
-    }
+def Nat.addZeroRight := fn n => rec n : fn n => Eq? (n + Nat.zero) (n) {
+  Nat.zero => Eq.refl?;
+  Nat.succ => fn pred ih => Eq.congr Nat.succ (pred + Nat.zero) pred ih
+}
 
-def Nat.addSuccRight := fn (n : Nat) (m : Nat) =>
-    rec n : fn (value : Nat) =>
-        Eq Nat (Nat.add value (Nat.succ m)) (Nat.succ (Nat.add value m)) {
+def Nat.addSuccRight := fn n m => rec n : fn n => Eq Nat (n + (Nat.succ m)) (Nat.succ (n + m)) {
         Nat.zero => Eq.refl (Nat.succ m);
-        Nat.succ => fn (predecessor : Nat)
-            (ih : Eq Nat
-                (Nat.add predecessor (Nat.succ m))
-                (Nat.succ (Nat.add predecessor m))) =>
-            Eq.congr Nat.succ
-                (Nat.add predecessor (Nat.succ m))
-                (Nat.succ (Nat.add predecessor m))
-                ih
+        Nat.succ => fn pred ih => Eq.congr Nat.succ ?? ih
     }
 
 def Nat.addComm := fn (n : Nat) (m : Nat) =>
@@ -27,20 +15,20 @@ def Nat.addComm := fn (n : Nat) (m : Nat) =>
                 (Nat.add m Nat.zero)
                 m
                 (Nat.addZeroRight m);
-        Nat.succ => fn (predecessor : Nat)
-            (ih : Eq Nat (Nat.add predecessor m) (Nat.add m predecessor)) =>
+        Nat.succ => fn pred
+            ih =>
             Eq.trans
-                (Nat.succ (Nat.add predecessor m))
-                (Nat.succ (Nat.add m predecessor))
-                (Nat.add m (Nat.succ predecessor))
+                (Nat.succ (Nat.add pred m))
+                (Nat.succ (Nat.add m pred))
+                (Nat.add m (Nat.succ pred))
                 (Eq.congr Nat.succ
-                    (Nat.add predecessor m)
-                    (Nat.add m predecessor)
+                    (Nat.add pred m)
+                    (Nat.add m pred)
                     ih)
                 (Eq.symm
-                    (Nat.add m (Nat.succ predecessor))
-                    (Nat.succ (Nat.add m predecessor))
-                    (Nat.addSuccRight m predecessor))
+                    (Nat.add m (Nat.succ pred))
+                    (Nat.succ (Nat.add m pred))
+                    (Nat.addSuccRight m pred))
     }
 
 def Nat.addAssoc := fn (n : Nat) (m : Nat) (k : Nat) =>
@@ -51,8 +39,8 @@ def Nat.addAssoc := fn (n : Nat) (m : Nat) (k : Nat) =>
         Nat.zero => Eq.refl (Nat.add m k);
         Nat.succ => fn (predecessor : Nat)
             (ih : Eq Nat
-                (Nat.add (Nat.add predecessor m) k)
-                (Nat.add predecessor (Nat.add m k))) =>
+                (Nat.add (Nat.add predecessor ?) k)
+                (Nat.add ??)) =>
             Eq.congr Nat.succ
                 (Nat.add (Nat.add predecessor m) k)
                 (Nat.add predecessor (Nat.add m k))

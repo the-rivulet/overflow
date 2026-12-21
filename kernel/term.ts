@@ -78,24 +78,47 @@ export class Universe extends Term {
 
 /** the type context stores variables and their assigned types. */
 export class TypeContext {
-    constructor(public map: Map<symbol, Term> = new Map(), public parent?: TypeContext) {}
-    get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    constructor(
+        public map: Map<symbol, Term> = new Map(),
+        public parent?: TypeContext,
+        /** A lower-priority context used by overlays without copying the parent chain. */
+        public fallback?: TypeContext
+    ) {}
+    get(id: symbol): Term | undefined {
+        return this.map.get(id) ?? this.parent?.get(id) ?? this.fallback?.get(id);
+    }
     has(id: symbol) { return this.get(id) != undefined; }
     extend(id: symbol, type: Term) { return new TypeContext(new Map([[id, type]]), this); }
     ids(): Set<symbol> {
-        const result = this.parent?.ids() ?? new Set<symbol>();
-        for(const id of this.map.keys()) result.add(id);
+        const result = new Set<symbol>();
+        const pending: TypeContext[] = [this];
+        const visited = new Set<TypeContext>();
+        while(pending.length) {
+            const current = pending.pop()!;
+            if(visited.has(current)) continue;
+            visited.add(current);
+            for(const id of current.map.keys()) result.add(id);
+            if(current.parent != undefined) pending.push(current.parent);
+            if(current.fallback != undefined) pending.push(current.fallback);
+        }
         return result;
     }
     containsContext(other: TypeContext) {
-        return [...other.ids()].every(id => this.has(id));
+        // The common case is a direct parent chain; avoid building identifier sets.
+        for(let current: TypeContext | undefined = this; current != undefined; current = current.parent) {
+            if(current == other) return true;
+        }
+        const available = this.ids();
+        for(const id of other.ids()) if(!available.has(id)) return false;
+        return true;
     }
     overlayTypeContext(fallback: TypeContext): TypeContext {
-        if(this == fallback) return this;
-        return new TypeContext(
-            new Map(this.map),
-            this.parent ? this.parent.overlayTypeContext(fallback) : fallback
-        );
+        for(let current: TypeContext | undefined = this; current != undefined; current = current.parent) {
+            if(current == fallback) return this;
+        }
+        // Preserve the caller's entire context chain as the higher-priority
+        // branch, then consult the captured context only for missing IDs.
+        return new TypeContext(new Map(), this, fallback);
     }
 }
 /** The value context stores local substitutions and global references. Global definitions are
@@ -105,38 +128,87 @@ export class ValueContext {
         public map: Map<symbol, Term> = new Map(),
         public parent?: ValueContext,
         /** definitions are kept separately from the references stored in `map` */
-        public definitions: Map<symbol, Term> = new Map()
+        public definitions: Map<symbol, Term> = new Map(),
+        /** A lower-priority context used by overlays without copying the parent chain. */
+        public fallback?: ValueContext
     ) {}
-    get(id: symbol): Term | undefined { return this.map.get(id) ?? this.parent?.get(id); }
+    get(id: symbol): Term | undefined {
+        return this.map.get(id) ?? this.parent?.get(id) ?? this.fallback?.get(id);
+    }
     getDefinition(id: symbol): Term | undefined {
-        return this.definitions.get(id) ?? this.parent?.getDefinition(id);
+        return this.definitions.get(id) ?? this.parent?.getDefinition(id) ?? this.fallback?.getDefinition(id);
+    }
+    /** ok I have to admit I just looked this one up.
+    it's apparently more efficient than just generating the whole array and then returning it,
+    presumably because there's not always a need to return the whole array */
+    *frames(): IterableIterator<ValueContext> {
+        const pending: ValueContext[] = [this];
+        const visited = new Set<ValueContext>();
+        while(pending.length) {
+            const current = pending.pop()!;
+            if(visited.has(current)) continue;
+            visited.add(current);
+            yield current;
+            if(current.fallback != undefined) pending.push(current.fallback);
+            if(current.parent != undefined) pending.push(current.parent);
+        }
+    }
+    containsContext(other: ValueContext) {
+        for(let current: ValueContext | undefined = this; current != undefined; current = current.parent) {
+            if(current == other) return true;
+        }
+        const values = new Set<symbol>();
+        const definitions = new Set<symbol>();
+        const pending: ValueContext[] = [this];
+        const visited = new Set<ValueContext>();
+        while(pending.length) {
+            const current = pending.pop()!;
+            if(visited.has(current)) continue;
+            visited.add(current);
+            for(const id of current.map.keys()) values.add(id);
+            for(const id of current.definitions.keys()) definitions.add(id);
+            if(current.parent != undefined) pending.push(current.parent);
+            if(current.fallback != undefined) pending.push(current.fallback);
+        }
+        const pendingOther: ValueContext[] = [other];
+        const visitedOther = new Set<ValueContext>();
+        while(pendingOther.length) {
+            const current = pendingOther.pop()!;
+            if(visitedOther.has(current)) continue;
+            visitedOther.add(current);
+            for(const id of current.map.keys()) if(!values.has(id)) return false;
+            for(const id of current.definitions.keys()) if(!definitions.has(id)) return false;
+            if(current.parent != undefined) pendingOther.push(current.parent);
+            if(current.fallback != undefined) pendingOther.push(current.fallback);
+        }
+        return true;
     }
     extend(id: symbol, value: Term) { return new ValueContext(new Map([[id, value]]), this); }
     extendConstant(id: symbol, constant: Constant, definition: Term) {
         return new ValueContext(new Map([[id, constant]]), this, new Map([[id, definition]]));
     }
     overlayValueContext(fallback: ValueContext): ValueContext {
-        if(this == fallback) return this;
-        return new ValueContext(
-            new Map(this.map),
-            this.parent ? this.parent.overlayValueContext(fallback) : fallback,
-            new Map(this.definitions)
-        );
+        for(let current: ValueContext | undefined = this; current != undefined; current = current.parent) {
+            if(current == fallback) return this;
+        }
+        return new ValueContext(new Map(), this, new Map(), fallback);
     }
     overlayDefinitions(fallback: ValueContext): ValueContext {
         if(this == fallback) return this;
         const definitions = new Map<symbol, Term>();
-        for(let current: ValueContext | undefined = this; current != undefined; current = current.parent) {
+        const pending = [fallback, this];
+        const visited = new Set<ValueContext>();
+        while(pending.length) {
+            const current = pending.pop()!;
+            if(visited.has(current)) continue;
+            visited.add(current);
             for(const [id, definition] of current.definitions) {
                 if(!definitions.has(id)) definitions.set(id, definition);
             }
+            if(current.fallback != undefined) pending.push(current.fallback);
+            if(current.parent != undefined) pending.push(current.parent);
         }
-        for(let current: ValueContext | undefined = fallback; current != undefined; current = current.parent) {
-            for(const [id, definition] of current.definitions) {
-                if(!definitions.has(id)) definitions.set(id, definition);
-            }
-        }
-        return new ValueContext(new Map(this.map), this.parent, definitions);
+        return new ValueContext(new Map(this.map), this.parent, definitions, this.fallback);
     }
 }
 /** the meta context stores metavariables' assigned values (if they have them). */
@@ -337,6 +409,13 @@ interface MetaSnapshot {
 /** all scopes combined into one! the ultimate scope! */
 export interface Scopes { tc: TypeContext; vc: ValueContext; mc: MetaContext; }
 export const emptyScopes: () => Scopes = () => ({tc: new TypeContext(), vc: new ValueContext(), mc: new MetaContext()})
+function overlayScopes(scopes: Scopes, captured: Scopes): Scopes {
+    return {
+        tc: scopes.tc.overlayTypeContext(captured.tc),
+        vc: scopes.vc.overlayValueContext(captured.vc),
+        mc: scopes.mc
+    };
+}
 
 /** metavariables, probably the part of this that I've rewritten the most times. they're complicated!
 metavariables hold the `Environment` in which they were defined, because they can only reference
@@ -361,7 +440,7 @@ export class Metavariable extends Term {
         if(declaration == undefined) throw new Error(`Metavariable ${this.name.name} is not registered`);
         const values = new Map<symbol, Term>();
         const definitions = new Map<symbol, Term>();
-        for(let current: ValueContext | undefined = scopes.vc; current != undefined; current = current.parent) {
+        for(const current of scopes.vc.frames()) {
             for(const [variable, value] of current.map) {
                 if(!values.has(variable)) values.set(variable, value);
             }
@@ -369,7 +448,7 @@ export class Metavariable extends Term {
                 if(!definitions.has(id)) definitions.set(id, definition);
             }
         }
-        for(let current: ValueContext | undefined = declaration.localVC; current != undefined; current = current.parent) {
+        for(const current of declaration.localVC.frames()) {
             for(const [variable, value] of current.map) {
                 if(!values.has(variable)) values.set(variable, value);
             }
@@ -610,28 +689,54 @@ export class PiType extends Term {
     get dependencies() { return this.ownDependencies; }
     get freeVariables() { return this.ownFreeVars; }
     toString() { return `${this.implicit ? "{" : "("}${this.binder.name} : ${this.inType.toString()}${this.implicit ? "}" : ")"} → ${this.outType.toString()}`; }
-    isDefEq(other: Term, scopes: Scopes) {
+    private comparisonScopes(scopes: Scopes): Scopes {
+        return overlayScopes(scopes, this.outType.scopes);
+    }
+    private instantiateCodomain(argument: Term, baseScopes: Scopes): Term {
+        const innerScopes = this.outType.getScopes(argument, baseScopes);
+        return this.outType.compute(innerScopes).evaluateIn(innerScopes);
+    }
+    private comparePiType(other: Term, scopes: Scopes, unify: boolean): boolean {
         const left = this.whnf(scopes), right = other.whnf(scopes);
         if(!(left instanceof PiType && right instanceof PiType)) return false;
         if(left.implicit != right.implicit) return false;
-        const leftDomain = left.inType.evaluateIn({...left.outType.scopes, mc: scopes.mc});
-        const rightDomain = right.inType.evaluateIn({...right.outType.scopes, mc: scopes.mc});
-        if(!leftDomain.isDefEq(rightDomain, scopes)) return false;
+
+        const leftOuterScopes = left.comparisonScopes(scopes);
+        const rightOuterScopes = right.comparisonScopes(scopes);
+        const leftDomain = left.inType.evaluateIn(leftOuterScopes);
+        const rightDomain = right.inType.evaluateIn(rightOuterScopes);
+        const domainsMatch = unify
+            ? leftDomain.unify(rightDomain, scopes)
+            : leftDomain.isDefEq(rightDomain, scopes);
+        if(!domainsMatch) return false;
+
         const fresh = new Variable(new Name(`_${left.binder.name}`), leftDomain);
-        const leftOutType = new TypeClosure(
-            left.binder, leftDomain,
-            innerScopes => left.outType.compute(innerScopes).evaluateIn(innerScopes),
-            left.outType.scopes, left.outType
-        );
-        const rightOutType = new TypeClosure(
-            right.binder, rightDomain,
-            innerScopes => right.outType.compute(innerScopes).evaluateIn(innerScopes),
-            right.outType.scopes, right.outType
-        );
-        const leftCodomain = leftOutType.onVariable(fresh, {...leftOutType.scopes, mc: scopes.mc});
-        const rightCodomain = rightOutType.onVariable(fresh, {...rightOutType.scopes, mc: scopes.mc});
-        const scopes2 = fresh.addTo(scopes);
-        return leftCodomain.isDefEq(rightCodomain, scopes2);
+        const freshScopes = fresh.addTo(scopes);
+        const comparisonScopes: Scopes = {
+            tc: freshScopes.tc
+                .extend(left.binder.id, leftDomain)
+                .extend(right.binder.id, leftDomain),
+            vc: freshScopes.vc
+                .extend(left.binder.id, fresh)
+                .extend(right.binder.id, fresh),
+            mc: scopes.mc
+        };
+        const leftBinder = new Variable(left.binder, leftDomain);
+        const rightBinder = new Variable(right.binder, rightDomain);
+
+        return scopes.mc.withVariableAliases(fresh, [leftBinder, rightBinder], () => {
+            const leftCodomainScopes = left.comparisonScopes(comparisonScopes);
+            const rightCodomainScopes = right.comparisonScopes(comparisonScopes);
+            const leftCodomain = left.instantiateCodomain(fresh, leftCodomainScopes);
+            const rightCodomain = right.instantiateCodomain(fresh, rightCodomainScopes);
+            if(leftCodomain == rightCodomain) return true;
+            return unify
+                ? leftCodomain.unify(rightCodomain, comparisonScopes)
+                : leftCodomain.isDefEq(rightCodomain, comparisonScopes);
+        });
+    }
+    isDefEq(other: Term, scopes: Scopes) {
+        return this.comparePiType(other, scopes, false);
     }
     type(scopes: Scopes) { return this.universeSort(scopes); }
     override evaluate(vc: ValueContext) { return this.evaluateIn({...this.outType.scopes, vc}); }
@@ -667,30 +772,7 @@ export class PiType extends Term {
         return new PiType(this.binder, normalizedInput, normalizedOutput, this.implicit);
     }
     override unifyInner(right: Term, scopes: Scopes) {
-        if(!(right instanceof PiType)) return false;
-        if(this.implicit != right.implicit) return false;
-        const leftDomain = this.inType.evaluateIn({...this.outType.scopes, mc: scopes.mc});
-        const rightDomain = right.inType.evaluateIn({...right.outType.scopes, mc: scopes.mc});
-        if(!leftDomain.unify(rightDomain, scopes)) return false;
-        const fresh = new Variable(new Name("unifier"), leftDomain);
-        const scopes2 = fresh.addTo(scopes);
-        const leftOutType = new TypeClosure(
-            this.binder, leftDomain,
-            innerScopes => this.outType.compute(innerScopes).evaluateIn(innerScopes),
-            this.outType.scopes, this.outType
-        );
-        const rightOutType = new TypeClosure(
-            right.binder, rightDomain,
-            innerScopes => right.outType.compute(innerScopes).evaluateIn(innerScopes),
-            right.outType.scopes, right.outType
-        );
-        const leftCodomain = leftOutType.onVariable(fresh, {...leftOutType.scopes, mc: scopes.mc});
-        const rightCodomain = rightOutType.onVariable(fresh, {...rightOutType.scopes, mc: scopes.mc});
-        const leftBinder = new Variable(this.binder, leftDomain);
-        const rightBinder = new Variable(right.binder, rightDomain);
-        return scopes.mc.withVariableAliases(fresh, [leftBinder, rightBinder], () =>
-            leftCodomain.unify(rightCodomain, scopes2)
-        );
+        return this.comparePiType(right, scopes, true);
     }
 }
 /** ...and once they're `evaluate`d, they capture their context */
@@ -727,11 +809,7 @@ export class ClosedPiType extends PiType {
             );
         });
         if(!hasSubstitution) return this;
-        const rebasedScopes: Scopes = {
-            tc: scopes.tc.overlayTypeContext(this.myScopes.tc),
-            vc: scopes.vc.overlayValueContext(this.myScopes.vc),
-            mc: scopes.mc
-        };
+        const rebasedScopes = overlayScopes(scopes, this.myScopes);
         const rebasedInput = this.inType.evaluateIn(rebasedScopes);
         const rebasedOutput = new TypeClosure(
             this.binder,
@@ -919,12 +997,7 @@ export class Call extends Term {
         if(!(functionType instanceof PiType)) {
             throw new Error(`Expected to call a function, but it was ${this.func.toString()}`);
         }
-        const captured = functionType.outType.scopes;
-        const applicationScopes: Scopes = {
-            tc: scopes.tc.overlayTypeContext(captured.tc),
-            vc: scopes.vc.overlayValueContext(captured.vc),
-            mc: scopes.mc
-        };
+        const applicationScopes = overlayScopes(scopes, functionType.outType.scopes);
         return functionType.outType.apply(this.arg.evaluateIn(scopes), applicationScopes);
     }
     override evaluate(vc: ValueContext) {

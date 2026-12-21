@@ -5,7 +5,7 @@ import { Elaborator } from "../parser/elaborator.js";
 import { Parser } from "../parser/parser.js";
 import { installPrelude } from "../prelude/install.js";
 import { eqType } from "../prelude/eq.js";
-import { natType, successor, zero } from "../prelude/nat.js";
+import { addName, natType, successor, zero } from "../prelude/nat.js";
 
 const source = `
 def plusZero := fn (v : Nat) => Nat.add v Nat.zero
@@ -113,6 +113,41 @@ describe("source-level recursors", () => {
                 expect(vecType.parameters[0]!.whnf(vecResult.scopes).toString()).toBe("Nat");
             }
         }
+    });
+
+    it("infers an unannotated dependent induction hypothesis for addition associativity", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const result = elaborator.elaborateModule(new Parser(`
+            def addAssocAuto := fn (a : Nat) (b : Nat) (c : Nat) =>
+                rec a : fn (a : Nat) => Eq Nat ((a + b) + c) (a + (b + c)) {
+                    Nat.zero => Eq.refl (b + c);
+                    Nat.succ => fn predecessor ih =>
+                        Eq.congr Nat.succ
+                            ((predecessor + b) + c)
+                            (predecessor + (b + c))
+                            ih
+                }
+        `).parseFile());
+
+        const theorem = result.definitions.get("addAssocAuto");
+        expect(theorem).toBeDefined();
+        expect(result.holes).toHaveLength(0);
+        const {value} = theorem!;
+        const n = successor(zero);
+        const m = successor(n);
+        const k = successor(m);
+        const proof = new Call(new Call(new Call(value, n), m), k);
+        const add = prelude.scopes.vc.get(addName.id)!;
+        const expected = eqType(
+            natType,
+            new Call(new Call(add, new Call(new Call(add, n), m)), k),
+            new Call(new Call(add, n), new Call(new Call(add, m), k))
+        );
+        expect(proof.type(result.scopes).isDefEq(expected, result.scopes)).toBe(true);
     });
 
     it("infers dependent induction-hypothesis types for unannotated branch lambdas", () => {

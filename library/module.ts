@@ -18,6 +18,7 @@ export type InstalledLibraryExports<T extends LibraryExportMap> = {
 export interface LibraryBootstrap {
     installers: Record<string, Installer>;
     globals: Readonly<Record<string, Name>>;
+    operators?: Readonly<Record<string, Name>>;
 }
 export interface LibraryImport {
     module: SourceLibraryModule<any, any>;
@@ -168,6 +169,7 @@ export class SourceLibraryModule<TDependencies, TExports extends LibraryExportMa
             const environment = installAll(emptyScopes(), this.options.bootstrap.installers);
             let compileScopes = environment.scopes;
             const globals = new Map(Object.entries(this.options.bootstrap.globals));
+            const operators = new Map(Object.entries(this.options.bootstrap.operators ?? {}));
             const importedProviders: {
                 module: SourceLibraryModule<any, any>;
                 fingerprint: readonly unknown[];
@@ -214,7 +216,7 @@ export class SourceLibraryModule<TDependencies, TExports extends LibraryExportMa
             const module = compileLibraryModule(
                 this.options.source,
                 compileScopes,
-                {globals, definitionNames}
+                {globals, operators, definitionNames}
             );
             for(const [exportKey, descriptor] of Object.entries(this.options.exports)) {
                 const definition = module.definitions.get(descriptor.sourceName);

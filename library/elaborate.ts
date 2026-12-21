@@ -50,11 +50,22 @@ export function compileLibraryModule(
     const syntax = new Parser(source).parseFile();
     const elaborator = new Elaborator(scopes, options);
     const module: ElaboratedModule = elaborator.elaborateModule(syntax);
-    if(module.holes.length) {
-        throw new Error(`Library module contains ${module.holes.length} unresolved source hole(s)`);
+    const unresolvedHoles = module.holes.filter(hole =>
+        module.scopes.mc.findUnsolvedMetavariables([hole.metavariable]).length > 0
+    );
+    if(unresolvedHoles.length) {
+        throw new Error(`Library module contains ${unresolvedHoles.length} unresolved source hole(s)`);
     }
     if(module.inductives.size) {
         throw new Error("Compiled source-library modules currently support definitions, not inductive declarations");
     }
     return new CompiledLibraryModule(source, module.definitions, module.scopes);
+}
+
+export function requiredDefinition(module: ReturnType<CompiledLibraryModule["install"]>, sourceName: string) {
+    const definition = module.definitions.get(sourceName);
+    if(definition == undefined) {
+        throw new Error(`Library module did not define "${sourceName}"`);
+    }
+    return definition;
 }

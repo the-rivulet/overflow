@@ -109,11 +109,8 @@ class SourceHoleExpression extends Expression {
             throw new Error("A source hole must elaborate to a metavariable");
         }
         const context = new Map<symbol, Variable>();
-        const frames: ValueContext[] = [];
-        for(let frame: ValueContext | undefined = term.localVC; frame != undefined; frame = frame.parent) {
-            frames.push(frame);
-        }
-        for(const frame of frames.reverse()) {
+        const frames = [...term.localVC.frames()].reverse();
+        for(const frame of frames) {
             for(const [id, value] of frame.map) {
                 if(value instanceof Variable && !(value instanceof Constant)) context.set(id, value);
                 else context.delete(id);

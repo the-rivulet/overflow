@@ -33,6 +33,9 @@ const natTheoremLibrary = new SourceLibraryModule({
             "Nat.add": addName,
             Eq: eqDefinition.name,
             "Eq.refl": reflConstructor.name
+        },
+        operators: {
+            "+": addName
         }
     }
 });
