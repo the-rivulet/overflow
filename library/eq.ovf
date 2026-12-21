@@ -1,0 +1,24 @@
+def Eq.j := fn {A : Type} (x : A)
+    (P : (y : A) -> (p : Eq A x y) -> Type)
+    (base : P x (Eq.refl x))
+    (y : A) (proof : Eq A x y) =>
+    rec proof : fn (right : A) (rightProof : Eq A x right) => P right rightProof {
+        Eq.refl => base
+    }
+
+def Eq.symm := fn {A : Type} (x : A) (y : A) (proof : Eq A x y) =>
+    Eq.j x
+        (fn (right : A) (rightProof : Eq A x right) => Eq A right x)
+        (Eq.refl x) y proof
+
+def Eq.trans := fn {A : Type} (x : A) (y : A) (z : A)
+    (leftProof : Eq A x y) (rightProof : Eq A y z) =>
+    Eq.j y
+        (fn (right : A) (rightProof : Eq A y right) => Eq A x right)
+        leftProof z rightProof
+
+def Eq.congr := fn {A : Type} {B : Type} (f : A -> B)
+    (x : A) (y : A) (proof : Eq A x y) =>
+    Eq.j x
+        (fn (right : A) (rightProof : Eq A x right) => Eq B (f x) (f right))
+        (Eq.refl (f x)) y proof

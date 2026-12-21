@@ -2,7 +2,7 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022"],
+    "lib": ["ES2022", "dom"],
     "types": ["node"],
 
     "module": "NodeNext",
@@ -20,8 +20,8 @@
     "skipLibCheck": true
   },
   "include": [
-    "src/**/*.ts",
-    "tests/**/*.ts"
+    "**/*.ts",
+    "**/*.d.ts"
   ],
   "exclude": [
     "node_modules"

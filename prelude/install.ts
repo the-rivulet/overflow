@@ -9,11 +9,16 @@ import { installOption, noneCons, optionDefinition, someCons } from "./option.js
 import { installPair, pairCons, pairDefinition } from "./pair.js";
 import { headCons, installVec, nilCons, vecDefinition } from "./vec.js";
 import { installBinaryTree, treeDefinition, treeLeafCons, treeNodeCons} from "./binaryTree.js";
-import { congrName, installEqTheorems, jName, symmName, transName } from "../library/eq.js";
-import { addZeroRightName, installNatTheorems } from "../library/nat.js";
+import { installEqTheorems } from "../library/eq.js";
+import { addAssocName, addCommName, addSuccRightName, addZeroRightName, installNatTheorems } from "../library/nat.js";
+
+function omitScopes<T extends {scopes: Scopes}>(result: T) {
+    const {scopes: _scopes, ...exports} = result;
+    return exports;
+}
 
 export function installPrelude(initialScopes: Scopes) {
-    const installed = installAll(initialScopes, {
+    const base = installAll(initialScopes, {
         bool: installBool,
         nat: installNat,
         option: installOption,
@@ -21,10 +26,17 @@ export function installPrelude(initialScopes: Scopes) {
         binaryTree: installBinaryTree,
         list: installList,
         pair: installPair,
-        eq: installEq,
-        eqTheorems: installEqTheorems,
-        natTheorems: installNatTheorems
+        eq: installEq
     });
+
+    const eqTheorems = installEqTheorems(base.scopes);
+    const natTheorems = installNatTheorems(eqTheorems.scopes, eqTheorems.names);
+    const installed = {
+        ...base,
+        scopes: natTheorems.scopes,
+        eqTheorems: omitScopes(eqTheorems),
+        natTheorems: omitScopes(natTheorems)
+    };
     const globals = new Map<string, Name>([
         ["Bool", boolDefinition.name],
         ["Bool.false", falseCons.name],
@@ -58,12 +70,15 @@ export function installPrelude(initialScopes: Scopes) {
         ["Eq.refl", reflConstructor.name],
 
         // theorems
-        ["Eq.j", jName],
-        ["Eq.symm", symmName],
-        ["Eq.trans", transName],
-        ["Eq.congr", congrName],
+        ["Eq.j", eqTheorems.names.j],
+        ["Eq.symm", eqTheorems.names.symm],
+        ["Eq.trans", eqTheorems.names.trans],
+        ["Eq.congr", eqTheorems.names.congr],
 
-        ["Nat.addZeroRight", addZeroRightName]
+        ["Nat.addZeroRight", addZeroRightName],
+        ["Nat.addSuccRight", addSuccRightName],
+        ["Nat.addComm", addCommName],
+        ["Nat.addAssoc", addAssocName]
     ]);
     return {...installed, globals, operators: new Map([["+", addName]])};
 }

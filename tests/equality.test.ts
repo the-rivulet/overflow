@@ -42,7 +42,7 @@ describe("propositional equality and J", () => {
     });
 
     it("J has a dependent function type", () => {
-        expect(eq.thm.jType.toString()).toContain("J_A");
+        expect(eq.thm.jType.toString()).toContain("P y proof");
         expect(eq.thm.jTerm.type(scopes).isDefEq(eq.thm.jType, scopes)).toBe(true);
     });
 

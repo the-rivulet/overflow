@@ -1,198 +1,50 @@
-import { installConstant, Name, PiType, Scopes, Term, TypeClosure, Universe, Variable } from "../kernel/term.js";
-import { InductiveRecExpr } from "../inductive/recursor.js";
-import { eqDefinition, eqType, reflConstructor } from "../prelude/eq.js";
-import { CallExpr, Expression, IdExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
-
-// helpers for constructing "J", an enigmatically named function
-function dependentPiType(
-    binder: Name,
-    domain: Term,
-    scopes: Scopes,
-    codomain: (argument: Term, innerScopes: Scopes) => Term
-) {
-    const neutral = new Variable(binder, domain), neutralScopes = neutral.addTo(scopes);
-    const body = codomain(neutral, neutralScopes);
-    const outType = new TypeClosure(binder, domain, nextScopes => {
-        const argument = nextScopes.vc.get(binder.id) ?? neutral;
-        const argumentScopes: Scopes = {
-            ...nextScopes,
-            tc: nextScopes.tc.extend(binder.id, domain),
-            vc: nextScopes.vc.extend(binder.id, argument)
-        };
-        return codomain(argument, argumentScopes);
-    }, scopes, body);
-    return new PiType(binder, domain, outType);
-}
-function buildJMotiveType(type: Term, left: Term, scopes: Scopes): Term {
-    const rightBinder = new Name("J_motive_right"), proofBinder = new Name("J_motive_proof");
-    return dependentPiType(rightBinder, type, scopes, (right, rightScopes) => {
-        const actualType = type.evaluateIn(rightScopes), actualLeft = left.evaluateIn(rightScopes);
-        return dependentPiType(
-            proofBinder,
-            eqType(actualType, actualLeft, right),
-            rightScopes,
-            () => new Universe(0)
-        );
-    });
-}
-
-/** the "J" combinator. let's break it down.
-J :
-    (A : Type 0) // the type of the objects to be equated
-    -> (x : A) // the first object
-    -> (P : // a function that 
-        (y : A) // a potential second object
-        -> Eq A x y // a potential x = y
-        -> Type 0 // a proposition
-    )
-    -> P x (refl A x) // the proposition is true about x
-    -> (y : A) // the second object
-    -> (p : Eq A x y -> P y p) // x = y means that it's true about y too
-*/
-function buildJExpression() {
-    const aName = new Name("J_A"), xName = new Name("J_x");
-    const motiveName = new Name("J_P"), baseName = new Name("J_d");
-    const yName = new Name("J_y"), proofName = new Name("J_p");
-    const motiveYName = new Name("J_motive_y"), motiveProofName = new Name("J_motive_p");
-
-    const A = new IdExpr(aName), x = new IdExpr(xName), y = new IdExpr(yName);
-    const proof = new IdExpr(proofName), P = new IdExpr(motiveName), reflCons = new IdExpr(reflConstructor.name);
-    const my = new IdExpr(motiveYName), mp = new IdExpr(motiveProofName), ed = new IdExpr(eqDefinition.name);
-
-    const eq = (left: Expression, right: Expression) => CallExpr.all(ed, A, left, right);
-    const reflExpr = (value: Expression) => CallExpr.all(reflCons, value);
-
-    const motiveType = new PiTypeExpr(motiveYName, A, new PiTypeExpr(
-        motiveProofName, eq(x, my), new UniverseExpr()
-    ));
-    const baseType = CallExpr.all(P, x, reflExpr(x));
-    const recursorMotive = PiExpr.all([
-        [motiveYName, A],
-        [motiveProofName, eq(x, my)]
-    ], CallExpr.all(P, my, mp));
-    
-    const recursor = new InductiveRecExpr(
-        eqDefinition, recursorMotive, new Map([[reflConstructor.name.id, new IdExpr(baseName)]]), proof
-    );
-
-    return PiExpr.all([
-        [aName, new UniverseExpr(), true],
-        [xName, A],
-        [motiveName, motiveType],
-        [baseName, baseType],
-        [yName, A],
-        [proofName, eq(x, y)]
-    ], recursor);
-}
+import { Name, Scopes } from "../kernel/term.js";
+import { eqDefinition, installEq, reflConstructor } from "../prelude/eq.js";
+import { SourceLibraryModule } from "./module.js";
+import equalitySource from "./eq.ovf?raw";
 
 export const jName = new Name("Eq.j");
-export const jDefinition = buildJExpression();
+export const symmName = new Name("Eq.symm");
+export const transName = new Name("Eq.trans");
+export const congrName = new Name("Eq.congr");
 
-// some equality theorems
-const eq = (type: Expression, left: Expression, right: Expression) =>
-    CallExpr.all(new IdExpr(eqDefinition.name), type, left, right);
-const reflExpr = (value: Expression) =>
-    CallExpr.all(new IdExpr(reflConstructor.name), value);
-
-function buildSymmetryExpression() {
-    const AName = new Name("sym_A"), xName = new Name("sym_x");
-    const yName = new Name("sym_y"), pName = new Name("sym_p");
-    const motiveYName = new Name("sym_motive_y"), motivePName = new Name("sym_motive_p");
-
-    const A = new IdExpr(AName), x = new IdExpr(xName), y = new IdExpr(yName), p = new IdExpr(pName);
-
-    const motive = PiExpr.all([
-        [motiveYName, A],
-        [motivePName, eq(A, x, new IdExpr(motiveYName))]
-    ], eq(A, new IdExpr(motiveYName), x));
-
-    return PiExpr.all([
-        [AName, new UniverseExpr(), true],
-        [xName, A],
-        [yName, A],
-        [pName, eq(A, x, y)]
-    ], CallExpr.all(new IdExpr(jName), x, motive, reflExpr(x), y, p))
+export interface EqualityTheoremNames {
+    symm: Name;
+    trans: Name;
+    congr: Name;
 }
 
-function buildTransitivityExpression() {
-    const AName = new Name("trans_A"), xName = new Name("trans_x");
-    const yName = new Name("trans_y"), zName = new Name("trans_z");
-    const pName = new Name("trans_p"), qName = new Name("trans_q");
-    const motiveZName = new Name("trans_motive_z"), motiveQName = new Name("trans_motive_q");
-
-    const A = new IdExpr(AName), x = new IdExpr(xName), y = new IdExpr(yName);
-    const z = new IdExpr(zName), p = new IdExpr(pName), q = new IdExpr(qName);
-
-    const motive = PiExpr.all([
-        [motiveZName, A],
-        [motiveQName, eq(A, y, new IdExpr(motiveZName))]
-    ], eq(A, x, new IdExpr(motiveZName)));
-
-    return PiExpr.all([
-        [AName, new UniverseExpr(), true],
-        [xName, A],
-        [yName, A],
-        [zName, A],
-        [pName, eq(A, x, y)],
-        [qName, eq(A, y, z)]
-    ], CallExpr.all(new IdExpr(jName), y, motive, p, z, q));
-}
-
-export function buildCongruenceExpression() {
-    const typeAName = new Name("congr_A"), typeBName = new Name("congr_B");
-    const functionName = new Name("congr_f"), leftName = new Name("congr_x");
-    const rightName = new Name("congr_y"), proofName = new Name("congr_p");
-    const functionArgumentName = new Name("congr_function_argument");
-    const motiveRightName = new Name("congr_motive_y"), motiveProofName = new Name("congr_motive_p");
-
-    const A = new IdExpr(typeAName), B = new IdExpr(typeBName), f = new IdExpr(functionName);
-    const x = new IdExpr(leftName), y = new IdExpr(rightName), p = new IdExpr(proofName);
-
-    const fx = new CallExpr(f, x);
-    const functionType = new PiTypeExpr(functionArgumentName, A, B);
-    const motive = PiExpr.all([
-        [motiveRightName, A],
-        [motiveProofName, eq(A, x, new IdExpr(motiveRightName))]
-    ], eq(B, fx, new CallExpr(f, new IdExpr(motiveRightName))));
-
-    return PiExpr.all([
-        [typeAName, new UniverseExpr(), true],
-        [typeBName, new UniverseExpr(), true],
-        [functionName, functionType],
-        [leftName, A],
-        [rightName, A],
-        [proofName, eq(A, x, y)]
-    ], CallExpr.all(new IdExpr(jName), x, motive, reflExpr(fx), y, p));
-}
-
-export const symmName = new Name("Eq.symm"), symDefinition = buildSymmetryExpression();
-export const transName = new Name("Eq.trans"), transDefinition = buildTransitivityExpression();
-export const congrName = new Name("Eq.congr"), congrDefinition = buildCongruenceExpression();
-
-/** expects this scope to already have eq installed */
-export function installEqTheorems(scopes: Scopes) {
-    for(const name of [jName, symmName, transName, congrName]) {
-        if(scopes.tc.has(name.id)) {
-            throw new Error(`Name ${name.name} is already defined`);
+export const equalityLibrary = new SourceLibraryModule({
+    source: equalitySource,
+    exports: {
+        j: {sourceName: "Eq.j", name: jName},
+        symm: {sourceName: "Eq.symm", name: symmName},
+        trans: {sourceName: "Eq.trans", name: transName},
+        congr: {sourceName: "Eq.congr", name: congrName}
+    },
+    bootstrap: {
+        installers: {eq: installEq},
+        globals: {
+            Eq: eqDefinition.name,
+            "Eq.refl": reflConstructor.name
         }
     }
+});
 
-    const jTerm = jDefinition.evaluateIn(scopes), jType = jTerm.type(scopes);
-    let currentScopes = installConstant(scopes, jName, jType, jTerm).scopes;
-
-    const symmTerm = symDefinition.evaluateIn(currentScopes), symmType = symmTerm.type(currentScopes);
-    currentScopes = installConstant(currentScopes, symmName, symmType, symmTerm).scopes;
-    const transTerm = transDefinition.evaluateIn(currentScopes), transType = transTerm.type(currentScopes);
-    currentScopes = installConstant(currentScopes, transName, transType, transTerm).scopes;
-    const congrTerm = congrDefinition.evaluateIn(currentScopes), congrType = congrTerm.type(currentScopes);
-    currentScopes = installConstant(currentScopes, congrName, congrType, congrTerm).scopes;
-
+export function installEqTheorems(scopes: Scopes) {
+    const module = equalityLibrary.install(scopes, undefined);
+    const {j, symm, trans, congr} = module.exports;
+    const names = {j: j.name, symm: symm.name, trans: trans.name, congr: congr.name};
     return {
-        ...scopes,
-        scopes: currentScopes,
-        jTerm, jType,
-        symmTerm, symmType,
-        transTerm, transType,
-        congrTerm, congrType
+        scopes: module.scopes,
+        names,
+        jTerm: j.value,
+        jType: j.type,
+        symmTerm: symm.value,
+        symmType: symm.type,
+        transTerm: trans.value,
+        transType: trans.type,
+        congrTerm: congr.value,
+        congrType: congr.type
     };
 }

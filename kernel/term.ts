@@ -154,6 +154,42 @@ export class MetaContext {
     get(id: symbol) { return this.map.get(id); }
     getDeclaration(id: symbol) { return this.declarations.get(id); }
     getAllDeclarations(): Metavariable[] { return [...this.declarations.values()]; }
+    /** imports only reachable and solved metavariables */
+    importSolved(source: MetaContext, roots: Iterable<symbol>) {
+        const pending = [...roots];
+        const imported = new Map<symbol, {declaration: Metavariable; solution: Term; dependencies: Set<symbol>}>();
+        while(pending.length) {
+            const id = pending.pop()!;
+            if(imported.has(id)) continue;
+            if(this.declarations.has(id)) {
+                const declaration = source.getDeclaration(id);
+                const solution = source.get(id);
+                if(declaration == undefined || solution == undefined || this.declarations.get(id) != declaration || this.map.get(id) != solution) {
+                    throw new Error(`Cannot import compiled metavariable ${declaration?.toString() ?? String(id)} because it conflicts with an existing declaration`);
+                }
+                continue;
+            }
+            const declaration = source.getDeclaration(id);
+            if(declaration == undefined) {
+                throw new Error(`Compiled library term depends on unregistered metavariable ${String(id)}`);
+            }
+            const solution = source.get(id);
+            if(solution == undefined) {
+                throw new Error(`Compiled library contains unresolved metavariable ${declaration.toString()}`);
+            }
+            const dependencies = new Set(source.dependenciesOf(id));
+            imported.set(id, {declaration, solution, dependencies});
+            for(const dependency of declaration.expectedType.dependencies) pending.push(dependency);
+            for(const dependency of solution.dependencies) pending.push(dependency);
+            for(const dependency of dependencies) pending.push(dependency);
+        }
+
+        for(const [id, entry] of imported) {
+            this.declarations.set(id, entry.declaration);
+            this.map.set(id, entry.solution);
+            this.dependencies.set(id, new Set(entry.dependencies));
+        }
+    }
     dependsOn(start: symbol, target: symbol, visited = new Set<symbol>()): boolean {
         if(start == target) return true;
         if(visited.has(start)) return false;

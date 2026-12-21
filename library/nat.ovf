@@ -1,0 +1,60 @@
+def Nat.addZeroRight := fn (n : Nat) =>
+    rec n : fn (value : Nat) => Eq Nat (Nat.add value Nat.zero) value {
+        Nat.zero => Eq.refl Nat.zero;
+        Nat.succ => fn (predecessor : Nat)
+            (ih : Eq Nat (Nat.add predecessor Nat.zero) predecessor) =>
+            Eq.congr Nat.succ (Nat.add predecessor Nat.zero) predecessor ih
+    }
+
+def Nat.addSuccRight := fn (n : Nat) (m : Nat) =>
+    rec n : fn (value : Nat) =>
+        Eq Nat (Nat.add value (Nat.succ m)) (Nat.succ (Nat.add value m)) {
+        Nat.zero => Eq.refl (Nat.succ m);
+        Nat.succ => fn (predecessor : Nat)
+            (ih : Eq Nat
+                (Nat.add predecessor (Nat.succ m))
+                (Nat.succ (Nat.add predecessor m))) =>
+            Eq.congr Nat.succ
+                (Nat.add predecessor (Nat.succ m))
+                (Nat.succ (Nat.add predecessor m))
+                ih
+    }
+
+def Nat.addComm := fn (n : Nat) (m : Nat) =>
+    rec n : fn (value : Nat) => Eq Nat (Nat.add value m) (Nat.add m value) {
+        Nat.zero =>
+            Eq.symm
+                (Nat.add m Nat.zero)
+                m
+                (Nat.addZeroRight m);
+        Nat.succ => fn (predecessor : Nat)
+            (ih : Eq Nat (Nat.add predecessor m) (Nat.add m predecessor)) =>
+            Eq.trans
+                (Nat.succ (Nat.add predecessor m))
+                (Nat.succ (Nat.add m predecessor))
+                (Nat.add m (Nat.succ predecessor))
+                (Eq.congr Nat.succ
+                    (Nat.add predecessor m)
+                    (Nat.add m predecessor)
+                    ih)
+                (Eq.symm
+                    (Nat.add m (Nat.succ predecessor))
+                    (Nat.succ (Nat.add m predecessor))
+                    (Nat.addSuccRight m predecessor))
+    }
+
+def Nat.addAssoc := fn (n : Nat) (m : Nat) (k : Nat) =>
+    rec n : fn (value : Nat) =>
+        Eq Nat
+            (Nat.add (Nat.add value m) k)
+            (Nat.add value (Nat.add m k)) {
+        Nat.zero => Eq.refl (Nat.add m k);
+        Nat.succ => fn (predecessor : Nat)
+            (ih : Eq Nat
+                (Nat.add (Nat.add predecessor m) k)
+                (Nat.add predecessor (Nat.add m k))) =>
+            Eq.congr Nat.succ
+                (Nat.add (Nat.add predecessor m) k)
+                (Nat.add predecessor (Nat.add m k))
+                ih
+    }

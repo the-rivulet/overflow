@@ -9,6 +9,7 @@ type Names = ReadonlyMap<string, Name>;
 export interface ElaboratorOptions {
     globals?: Names;
     operators?: Names;
+    definitionNames?: Names;
 }
 
 /** turns out it's more convenient not to write out the line and column everywhere */
@@ -156,11 +157,13 @@ export type InductiveFieldDefinition = {
 export class Elaborator {
     globals: Map<string, Name>;
     operators: Names;
+    definitionNames: Names;
     annotations = new Map<string, SourceAnnotation>();
     holes = new Map<string, SourceHole>();
     constructor(public currentScopes: Scopes, options: ElaboratorOptions = {}) {
         this.globals = new Map(options.globals);
         this.operators = options.operators ?? new Map();
+        this.definitionNames = options.definitionNames ?? new Map();
     }
     get sourceAnnotations() {
         return [...this.annotations.values()].sort((a, b) => a.span.start.progress - b.span.start.progress || b.span.end.progress - a.span.end.progress);
@@ -701,7 +704,7 @@ export class Elaborator {
                 declaration.span
             );
         }
-        const name = new Name(declaration.name);
+        const name = this.definitionNames.get(declaration.name) ?? new Name(declaration.name);
         const typeExpression = declaration.type == undefined
             ? undefined
             : this.elaborate(declaration.type, new Map());

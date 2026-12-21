@@ -212,7 +212,16 @@ export class PiExpr extends Expression {
 
 export class CallExpr extends Expression {
     constructor(public func: Expression, public arg: Expression) { super(); }
-    toString() { return `(${this.func.toString()}) (${this.arg.toString()})`; }
+    toString() {
+        const args: Expression[] = [];
+        let head: Expression = this;
+        while(head instanceof CallExpr) { args.unshift(head.arg); head = head.func; }
+        const renderedArgs = args.map(arg => {
+            const text = arg.toString();
+            return (arg instanceof IdExpr) ? text : `(${text})`;
+        });
+        return [head.toString(), ...renderedArgs].join(" ");
+    }
     check(scopes: Scopes) {
         let result: Term | undefined;
         const success = scopes.mc.transaction(() => {
