@@ -31,7 +31,8 @@ enum Keyword {
     function = "fn",
     let = "let",
     universe = "Type",
-    recursor = "rec"
+    recursor = "rec",
+    match = "match"
 }
 function isKeyword(value: string): value is Keyword {
   return Object.values<string>(Keyword).includes(value);
@@ -201,6 +202,10 @@ export class InfixS extends Syntax { constructor(public operator: string, public
 export class GroupS extends Syntax { constructor(public expr: Syntax, span: Span) { super(span); } }
 export class RecCaseS { constructor(public constructorName: string, public body: Syntax, public span: Span, public constructorSpan: Span) {} }
 export class RecS extends Syntax { constructor(public variable: Syntax, public motive: Syntax, public cases: RecCaseS[], span: Span) { super(span); } }
+export class PatternBinderS { constructor(public name: string, public span: Span) {} }
+export class ConstructorPatternS { constructor(public constructorName: string, public binders: PatternBinderS[], public span: Span, public constructorSpan: Span) {} }
+export class MatchCaseS { constructor(public pattern: ConstructorPatternS, public body: Syntax, public span: Span) {} }
+export class MatchS extends Syntax { constructor(public variable: Syntax, public cases: MatchCaseS[], span: Span) { super(span); } }
 export class DefinitionS extends Syntax { constructor(public name: string, public type: Syntax | undefined, public value: Syntax, span: Span, public nameSpan: Span = span) { super(span); } }
 export class ConstructorS extends Syntax {constructor( public name: string, public fields: Binder[], public result: Syntax | undefined, span: Span, public nameSpan: Span = span) { super(span); } }
 export class InductiveS extends Syntax { constructor(public name: string, public parameters: Binder[], public familyType: Syntax, public constructors: ConstructorS[], span: Span, public nameSpan: Span = span) { super(span); } }
@@ -351,6 +356,7 @@ export class Parser {
         else if(this.atKeyword(Keyword.function)) return this.parseLambda();
         else if(this.atKeyword(Keyword.let)) return this.parseLet();
         else if(this.atKeyword(Keyword.recursor)) return this.parseRec();
+        else if(this.atKeyword(Keyword.match)) return this.parseMatch();
         else if(token.text == "(" && this.looksLikeTypedBinder("(")) return this.parseDependentPi("(", ")");
         else if(token.text == "{" && this.looksLikeTypedBinder("{")) return this.parseDependentPi("{", "}");
         else if(this.matchText("(")) {
@@ -437,6 +443,40 @@ export class Parser {
         const body = this.parseExpr(0);
         return new LetS(name.text, annotation, value, body, combineSpans(keyword.span, body.span), name.span);
     }
+    parseMatch() {
+        const keyword = this.expectKeyword(Keyword.match);
+        const variable = this.parseExpr(0);
+        this.expectText("{");
+        const cases: MatchCaseS[] = [];
+        while(!this.atText("}")) {
+            if(this.atEOF()) throw this.error(`Expected "}" to close match cases`);
+            const constructor = this.expectIdentifier();
+            const binders: PatternBinderS[] = [];
+            while(!this.atText("=>")) {
+                if(this.peek().kind != TokenKind.identifier) {
+                    throw this.error(`Expected a pattern variable or "=>" after constructor "${constructor.text}"`);
+                }
+                const binder = this.advance();
+                binders.push(new PatternBinderS(binder.text, binder.span));
+            }
+            this.expectText("=>");
+            const body = this.parseExpr(0);
+            const patternEnd = binders.at(-1)?.span.end ?? constructor.span.end;
+            const pattern = new ConstructorPatternS(
+                constructor.text,
+                binders,
+                {start: constructor.span.start, end: patternEnd},
+                constructor.span
+            );
+            cases.push(new MatchCaseS(pattern, body, combineSpans(constructor.span, body.span)));
+            if(!this.matchText(";") && !this.atText("}")) {
+                throw this.error(`Expected ";" or "}" after match case`);
+            }
+        }
+        if(!cases.length) throw this.error("A match expression must contain at least one case");
+        const close = this.expectText("}");
+        return new MatchS(variable, cases, combineSpans(keyword.span, close.span));
+    }
     parseRec() {
         const keyword = this.expectKeyword(Keyword.recursor);
         const variable = this.parseExpr(0);
@@ -469,7 +509,7 @@ export class Parser {
     }
     startsExpression(token: Token) {
         if(token.kind == TokenKind.identifier) return true;
-        else if(token.kind == TokenKind.keyword) return ([Keyword.universe, Keyword.function, Keyword.let, Keyword.recursor] as string[]).includes(token.text);
+        else if(token.kind == TokenKind.keyword) return ([Keyword.universe, Keyword.function, Keyword.let, Keyword.recursor, Keyword.match] as string[]).includes(token.text);
         else if(token.text == "(" || token.text == "?") return true;
         else if(token.text == "{") return this.looksLikeTypedBinder("{");
         else return false;

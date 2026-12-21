@@ -1,6 +1,6 @@
 import { Expression } from "../kernel/expression.js";
 import { Call, Name, Pi, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
-import { applyInductiveMotive, buildPiTelescope, Inductive, InductiveDefinition, InductiveClass, OccurrencePlan, ParameterLiftingDerivation, RecursiveOccurrenceInfo, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
+import { applyInductiveMotive, buildPiTelescope, Inductive, InductiveDefinition, InductiveClass, inferTypeFromConstructors, OccurrencePlan, ParameterLiftingDerivation, RecursiveOccurrenceInfo, termsAreDefEq, unifyTermArrays, unionTermMetadata } from "./inductive.js";
 
 function buildParameterLiftingCases(
     lifting: ParameterLiftingDerivation,
@@ -393,7 +393,11 @@ export class InductiveRecExpr extends Expression {
         let result: InductiveRec | undefined;
         const succeeded = scopes.mc.transaction(() => {
             const variable = this.variable.check(scopes);
-            const vtype = variable.type(scopes).whnf(scopes);
+            let vtype = variable.type(scopes).whnf(scopes);
+            if(!(vtype instanceof InductiveClass)) {
+                inferTypeFromConstructors(this.cases.keys(), variable.type(scopes), scopes);
+                vtype = variable.type(scopes).whnf(scopes);
+            }
             if(!(vtype instanceof InductiveClass)) {
                 throw new Error(`Cannot eliminate ${variable.toString()} because its type (${vtype.toString()}) is not an inductive family`);
             }
@@ -411,7 +415,8 @@ export class InductiveRecExpr extends Expression {
                 }
             }
             const parameters = [...vtype.parameters];
-            const motive = this.motive.check(scopes);
+            // this allows for some additional assigning
+            const motive = this.motive.verify(scopes, definition.motiveType(parameters, scopes));
             const checkedCases = new Map<symbol, Term>();
             for(const constructor of definition.constructors) {
                 const branchExpression = this.cases.get(constructor.name.id)!;

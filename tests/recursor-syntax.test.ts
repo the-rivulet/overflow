@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Call, emptyScopes } from "../kernel/term.js";
-import { Inductive } from "../inductive/inductive.js";
+import { Call, emptyScopes, PiType } from "../kernel/term.js";
+import { Inductive, InductiveClass } from "../inductive/inductive.js";
 import { Elaborator } from "../parser/elaborator.js";
 import { Parser } from "../parser/parser.js";
 import { installPrelude } from "../prelude/install.js";
@@ -17,8 +17,7 @@ def caseS := fn p ih => Eq.congr succFunction (plusZero p) p ih
 def succZeroRight := fn (n : Nat) => rec n : motive {
     Nat.zero => caseZ;
     Nat.succ => caseS
-}
-`;
+}`;
 
 describe("source-level recursors", () => {
     it("elaborates the Nat.succZeroRight proof using rec syntax", () => {
@@ -46,7 +45,76 @@ describe("source-level recursors", () => {
         expect(reducedProof.type(result.scopes).isDefEq(expectedType, result.scopes)).toBe(true);
     });
 
-    // going to use this commutativity proof as an example for a few tests
+    it("infers an unannotated recursor scrutinee type from its cases", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const result = elaborator.elaborateModule(new Parser(`
+            def motive := fn (n : Nat) => Nat
+            def pred := fn x => rec x : motive {
+                Nat.zero => Nat.zero;
+                Nat.succ => fn predecessor ih => predecessor
+            }
+        `).parseFile());
+        const pred = result.definitions.get("pred")!;
+        const functionType = pred.type.whnf(result.scopes);
+        expect(functionType).toBeInstanceOf(PiType);
+        if(functionType instanceof PiType) {
+            const scrutineeType = functionType.inType.whnf(result.scopes);
+            expect(scrutineeType).toBeInstanceOf(InductiveClass);
+            if(scrutineeType instanceof InductiveClass) {
+                expect(scrutineeType.definition.name.name).toBe("Nat");
+            }
+        }
+        expect(result.holes).toHaveLength(0);
+    });
+
+    it("uses a dependent motive to infer parameters of an unknown scrutinee", () => {
+        const prelude = installPrelude(emptyScopes());
+        const elaborator = new Elaborator(prelude.scopes, {
+            globals: prelude.globals,
+            operators: prelude.operators
+        });
+        const result = elaborator.elaborateModule(new Parser(`
+            def listMotive := fn (xs : List Nat) => Bool
+            def allTrue := fn xs => rec xs : listMotive {
+                List.nil => Bool.true;
+                List.cons => fn head tail ih => Bool.false
+            }
+        `).parseFile());
+        const allTrue = result.definitions.get("allTrue")!;
+        const functionType = allTrue.type.whnf(result.scopes);
+        expect(functionType).toBeInstanceOf(PiType);
+        if(functionType instanceof PiType) {
+            const listType = functionType.inType.whnf(result.scopes);
+            expect(listType).toBeInstanceOf(InductiveClass);
+            if(listType instanceof InductiveClass) {
+                expect(listType.definition.name.name).toBe("List");
+                expect(listType.parameters[0]!.whnf(result.scopes).toString()).toBe("Nat");
+            }
+        }
+        const vecResult = elaborator.elaborateModule(new Parser(`
+            def vecMotive := fn (n : Nat) => fn (values : Vec Nat n) => Bool
+            def allTrueVec := fn xs => rec xs : vecMotive {
+                Vec.nil => Bool.true;
+                Vec.cons => fn length head tail ih => Bool.false
+            }
+        `).parseFile());
+        const allTrueVec = vecResult.definitions.get("allTrueVec")!;
+        const vecFunctionType = allTrueVec.type.whnf(vecResult.scopes);
+        expect(vecFunctionType).toBeInstanceOf(PiType);
+        if(vecFunctionType instanceof PiType) {
+            const vecType = vecFunctionType.inType.whnf(vecResult.scopes);
+            expect(vecType).toBeInstanceOf(InductiveClass);
+            if(vecType instanceof InductiveClass) {
+                expect(vecType.definition.name.name).toBe("Vec");
+                expect(vecType.parameters[0]!.whnf(vecResult.scopes).toString()).toBe("Nat");
+            }
+        }
+    });
+
     it("infers dependent induction-hypothesis types for unannotated branch lambdas", () => {
         const prelude = installPrelude(emptyScopes());
         const elaborator = new Elaborator(prelude.scopes, {

@@ -1,4 +1,4 @@
-import { Call, installConstant, Metavariable, Name, Pi, PiType, Scopes, Term, TermMetadata, TypeClosure, Universe, ValueContext, Variable } from "../kernel/term.js";
+import { Call, Constant, installConstant, Metavariable, Name, Pi, PiType, Scopes, Term, TermMetadata, TypeClosure, Universe, ValueContext, Variable } from "../kernel/term.js";
 
 // inductive types! these are seriously complicated!
 
@@ -415,6 +415,9 @@ export class InductiveDefinition {
                 }
                 return {kind: "parameter", parameterIndex: target.parameterIndex};
             }
+            if(target.kind == "family" && target.parameterValues.some(parameter => reduced.isDefEq(parameter, scopes))) {
+                return undefined;
+            }
             if(reduced instanceof InductiveClass) {
                 if(reduced.definition == target.definition) {
                     if(!positivity) {
@@ -827,6 +830,19 @@ export class InductiveDefinition {
         const resultIndices = this.checkedResultIndices(constructor, parameterValues, proposedIndices, fieldScopes);
         return new Inductive(this, constructor, parameterValues, fieldValues, resultIndices);
     }
+    /** construct the expected type of a motive for this inductive family */
+    motiveType(parameterValues: Term[], scopes: Scopes): Term {
+        const parameterScopes = this.scopesForParameters(parameterValues, scopes);
+        const valueBinder = new Name(`_${this.name.name}_motive_value`);
+        const entries: FieldDefinition[] = [...this.indices, {binder: valueBinder, type: indexScopes => new InductiveClass(
+            this, parameterValues, this.indices.map(index => scopedValue(indexScopes, index.binder))
+        )}];
+        return buildPiTypeTelescope(
+            entries,
+            parameterScopes,
+            () => new Universe(this.universeLevel)
+        );
+    }
     /** determine the expected type for a recursor */
     constructorCaseType(constructor: ConstructorDefinition, parameterValues: Term[], motive: Term, scopes: Scopes) {
         if(!this.constructors.includes(constructor)) {
@@ -953,4 +969,69 @@ export class InductiveDefinition {
             constructorTypes
         };
     }
+}
+
+
+/** go through constructors and attempt to determine their common class */
+export function inferTypeFromConstructors(constructorIds: Iterable<symbol>, scrutineeType: Term, scopes: Scopes) {
+    const ids = [...new Set(constructorIds)];
+    if(ids.length == 0) return undefined;
+    let inferred: InductiveClass | undefined;
+    const succeeded = scopes.mc.transaction(() => {
+        let definition: InductiveDefinition | undefined;
+        let parameters: Term[] | undefined;
+        const unresolvedScrutineeType = scrutineeType.whnf(scopes);
+        const metaScopes = unresolvedScrutineeType instanceof Metavariable
+            ? {tc: unresolvedScrutineeType.localTC, vc: unresolvedScrutineeType.localVC, mc: scopes.mc}
+            : scopes;
+
+        for(const id of ids) {
+            const constructor = scopes.vc.get(id);
+            if(!(constructor instanceof Constant)) return false;
+            // apply everything to a new metavariable (to see what happens)
+            let application: Term = constructor;
+            let resultType = application.type(scopes).whnf(scopes);
+            let binderCount = 0;
+            while(resultType instanceof PiType) {
+                if(++binderCount > 256) return false;
+                const domain = resultType.inType.evaluateIn(scopes);
+                const argument = Metavariable.fresh(domain, metaScopes);
+                application = new Call(application, argument);
+                resultType = application.type(scopes).whnf(scopes);
+            }
+            if(!(resultType instanceof InductiveClass) ||
+                !resultType.definition.constructors.some(item => item.name.id == id)) return false;
+            if(definition == undefined) {
+                definition = resultType.definition;
+                parameters = [...resultType.parameters];
+                continue;
+            }
+            if(resultType.definition != definition || parameters == undefined ||
+                resultType.parameters.length != parameters.length) return false;
+            for(let i = 0; i < parameters.length; i++) {
+                if(!parameters[i]!.unify(resultType.parameters[i]!, scopes)) return false;
+            }
+        }
+        if(definition == undefined || parameters == undefined) return false;
+
+        let indexScopes = definition.scopesForParameters(parameters, scopes);
+        const indices: Term[] = [];
+        for(const index of definition.indices) {
+            const indexType = index.type(indexScopes).evaluateIn(indexScopes);
+            const indexValue = Metavariable.fresh(indexType, metaScopes);
+            indices.push(indexValue);
+            indexScopes = {
+                ...indexScopes,
+                tc: indexScopes.tc.extend(index.binder.id, indexType),
+                vc: indexScopes.vc.extend(index.binder.id, indexValue)
+            };
+        }
+
+        const familyType = new InductiveClass(definition, parameters, indices);
+        if(!scrutineeType.unify(familyType, scopes)) return false;
+        inferred = familyType;
+        return true;
+    });
+
+    return succeeded ? inferred : undefined;
 }

@@ -1,8 +1,8 @@
-import { ConstructorDefinition, InductiveDefinition } from "../inductive/inductive.js";
+import { ConstructorDefinition, InductiveClass, InductiveDefinition, inferTypeFromConstructors } from "../inductive/inductive.js";
 import { InductiveRecExpr } from "../inductive/recursor.js";
 import { CallExpr, Expression, HoleExpr, IdExpr, LetExpr, PiExpr, PiTypeExpr, UniverseExpr } from "../kernel/expression.js";
 import { Constant, installConstant, Let, Metavariable, Name, Pi, PiType, Scopes, Term, Universe, ValueContext, Variable } from "../kernel/term.js";
-import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS, HoleS } from "./parser.js";
+import { Binder, CallS, ConstructorS, DefinitionS, GroupS, InductiveS, InfixS, LetS, MatchS, ModuleS, NameS, PiS, PiTypeS, RecS, Span, Syntax, UniverseS, HoleS } from "./parser.js";
 
 type Names = ReadonlyMap<string, Name>;
 /** install additional names and operations */
@@ -245,6 +245,8 @@ export class Elaborator {
                 expression = this.elaborateLet(syntax, locals);
             } else if(syntax instanceof RecS) {
                 expression = this.elaborateRec(syntax, locals);
+            } else if(syntax instanceof MatchS) {
+                expression = new MatchExpression(this, syntax, locals);
             } else if(syntax instanceof InfixS) {
                 expression = this.elaborateInfix(syntax, locals);
             } else if(syntax instanceof GroupS) {
@@ -731,5 +733,197 @@ export class Elaborator {
                 declaration.span
             );
         }
+    }
+}
+
+/** An expression wrapper for ordinary, non-dependent constructor matching.
+ * It elaborates to the existing inductive recursor; no new kernel term is introduced. */
+class StaticTermExpression extends Expression {
+    constructor(public term: Term, private description: string) { super(); }
+    toString() { return this.description; }
+    check(scopes: Scopes) { return this.term.evaluateIn(scopes); }
+}
+
+class MatchExpression extends Expression {
+    constructor(public elaborator: Elaborator, public syntax: MatchS, public locals: Names) { super(); }
+    toString() { return `match ${this.syntax.variable instanceof NameS ? this.syntax.variable.name : "..."} { ... }`; }
+    check(scopes: Scopes) { return this.compile(scopes); }
+    override verify(scopes: Scopes, expectedType: Term) { return this.compile(scopes, expectedType); }
+    compile(scopes: Scopes, expectedType?: Term): Term {
+        try {
+            const variableExpression = this.elaborator.elaborate(this.syntax.variable, this.locals);
+            const variable = variableExpression.check(scopes);
+            let variableType = variable.type(scopes).whnf(scopes);
+            const patternConstructors = this.syntax.cases.map(branch => {
+                const constructorName = this.elaborator.globalNames.get(branch.pattern.constructorName);
+                if(constructorName == undefined) {
+                    throw new ElaborationError(
+                        `Unknown constructor "${branch.pattern.constructorName}" in match pattern`,
+                        branch.pattern.constructorSpan
+                    );
+                }
+                return constructorName;
+            });
+            if(!(variableType instanceof InductiveClass)) {
+                inferTypeFromConstructors(
+                    patternConstructors.map(constructor => constructor.id),
+                    variable.type(scopes),
+                    scopes
+                );
+                variableType = variable.type(scopes).whnf(scopes);
+            }
+            if(!(variableType instanceof InductiveClass)) {
+                throw new ElaborationError(
+                    `Cannot match on ${variable.toString()} because its type (${variableType.toString()}) is not an inductive family`,
+                    this.syntax.variable.span
+                );
+            }
+            const definition = variableType.definition;
+            const cases = new Map<symbol, Expression>();
+            const seen = new Set<symbol>();
+            let resultType = expectedType;
+            let inferredFirstBody: Term | undefined;
+            for(let branchIndex = 0; branchIndex < this.syntax.cases.length; branchIndex++) {
+                const branch = this.syntax.cases[branchIndex]!;
+                const pattern = branch.pattern;
+                const constructorName = patternConstructors[branchIndex]!;
+                const constructor = definition.constructors.find(item => item.name.id == constructorName.id);
+                if(constructor == undefined) {
+                    throw new ElaborationError(
+                        `Constructor "${pattern.constructorName}" does not belong to ${definition.name.name}`,
+                        pattern.constructorSpan
+                    );
+                }
+                if(seen.has(constructor.name.id)) {
+                    throw new ElaborationError(
+                        `Duplicate match case "${pattern.constructorName}"`,
+                        pattern.constructorSpan
+                    );
+                }
+                seen.add(constructor.name.id);
+
+                if(pattern.binders.length != constructor.fields.length) {
+                    throw new ElaborationError(
+                        `Pattern "${pattern.constructorName}" expects ${constructor.fields.length} field bindings, got ${pattern.binders.length}`,
+                        pattern.span
+                    );
+                }
+
+                let branchScopes = definition.scopesForParameters(variableType.parameters, scopes);
+                const branchLocals = new Map(this.locals);
+                const fieldIds = new Set<symbol>();
+                const seenBinders = new Set<string>();
+                for(let i = 0; i < constructor.fields.length; i++) {
+                    const field = constructor.fields[i]!;
+                    const sourceBinder = pattern.binders[i]!;
+                    const fieldType = field.type(branchScopes).evaluateIn(branchScopes);
+                    const fieldVariable = new Variable(field.binder, fieldType);
+                    branchScopes = fieldVariable.addTo(branchScopes);
+                    fieldIds.add(field.binder.id);
+
+                    if(sourceBinder.name == "_") continue;
+                    if(seenBinders.has(sourceBinder.name)) {
+                        throw new ElaborationError(
+                            `Pattern variable "${sourceBinder.name}" is bound more than once`,
+                            sourceBinder.span
+                        );
+                    }
+                    seenBinders.add(sourceBinder.name);
+                    branchLocals.set(sourceBinder.name, field.binder);
+                    this.elaborator.recordAnnotation({
+                        span: sourceBinder.span,
+                        type: fieldType,
+                        name: sourceBinder.name
+                    });
+                }
+
+                let bodyExpression: Expression = this.elaborator.elaborate(branch.body, branchLocals);
+                if(resultType == undefined && inferredFirstBody == undefined) {
+                    inferredFirstBody = bodyExpression.check(branchScopes);
+                    resultType = inferredFirstBody.type(branchScopes);
+                    const resolvedResultType = resultType.whnf(branchScopes);
+                    const dependsOnPattern = [...fieldIds].some(id => resolvedResultType.freeVariables.has(id));
+                    const hasBranchLocalMetavariables = scopes.mc
+                        .findUnsolvedMetavariables([resolvedResultType])
+                        .some(meta => !scopes.tc.containsContext(meta.localTC));
+                    if(dependsOnPattern || hasBranchLocalMetavariables) {
+                        throw new ElaborationError(
+                            "Cannot infer a non-dependent match result type from the first branch; its type depends on a pattern variable or an unresolved branch-local metavariable. Add an expected type",
+                            branch.body.span
+                        );
+                    }
+                    resultType = resolvedResultType;
+                    bodyExpression = new StaticTermExpression(inferredFirstBody, bodyExpression.toString());
+                } else {
+                    const checkedBody = bodyExpression.verify(branchScopes, resultType!);
+                    bodyExpression = new StaticTermExpression(checkedBody, bodyExpression.toString());
+                }
+
+                const inductionHypothesisCount = definition.analyzeRecursiveOccurrences(
+                    constructor,
+                    variableType.parameters,
+                    scopes
+                ).length;
+                for(let i = inductionHypothesisCount - 1; i >= 0; i--) {
+                    bodyExpression = new PiExpr(new Name(`_match_ih${i}`), bodyExpression);
+                }
+                for(let i = constructor.fields.length - 1; i >= 0; i--) {
+                    const field = constructor.fields[i]!;
+                    bodyExpression = new PiExpr(field.binder, bodyExpression, field.implicit ?? false);
+                }
+                cases.set(constructor.name.id, bodyExpression);
+            }
+
+            for(const constructor of definition.constructors) {
+                if(!cases.has(constructor.name.id)) {
+                    throw new ElaborationError(
+                        `Missing match case "${definition.name.name}.${constructor.name.name}"`,
+                        this.syntax.span
+                    );
+                }
+            }
+
+            if(resultType == undefined) throw new ElaborationError("Could not infer the result type of this match", this.syntax.span);
+            const motive = this.makeConstantMotive(definition, variableType.parameters, resultType, scopes);
+            const recursor = new InductiveRecExpr(
+                new StaticTermExpression(motive, "<match motive>"),
+                cases,
+                new StaticTermExpression(variable, variable.toString())
+            );
+            const checked = recursor.check(scopes);
+            if(expectedType != undefined && !checked.type(scopes).tryUnify(expectedType, scopes)) {
+                throw new ElaborationError(
+                    `Match expression has type ${checked.type(scopes).toString()}, expected ${expectedType.toString()}`,
+                    this.syntax.span
+                );
+            }
+            return checked;
+        } catch(error) {
+            if(error instanceof ElaborationError) throw error;
+            throw new ElaborationError(
+                error instanceof Error ? error.message : String(error),
+                this.syntax.span
+            );
+        }
+    }
+    // utility to assemble the recursive motive
+    makeConstantMotive(definition: InductiveDefinition, parameters: Term[], resultType: Term, scopes: Scopes) {
+        const initialScopes = definition.scopesForParameters(parameters, scopes);
+        const build = (index: number, indices: Term[], currentScopes: Scopes): Term => {
+            if(index == definition.indices.length) {
+                const valueBinder = new Name("_match_value");
+                return new Pi(valueBinder, new InductiveClass(definition, parameters, indices), resultType);
+            }
+            const indexDefinition = definition.indices[index]!;
+            const indexType = indexDefinition.type(currentScopes).evaluateIn(currentScopes);
+            const indexVariable = new Variable(indexDefinition.binder, indexType);
+            const body = build(
+                index + 1,
+                [...indices, indexVariable],
+                indexVariable.addTo(currentScopes)
+            );
+            return new Pi(indexDefinition.binder, indexType, body, indexDefinition.implicit ?? false);
+        };
+        return build(0, [], initialScopes);
     }
 }
